@@ -413,7 +413,7 @@ jobs:
             constraints/ci.txt
 
       - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # actions/setup-node@v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # actions/setup-node@v7.2.0
         with:
           node-version: "22"
 
@@ -699,7 +699,7 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             constraints/ci.txt
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # actions/setup-node@v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # actions/setup-node@v7.2.0
         with:
           node-version: "22"
       - name: Configure Ubuntu mirrors for browser dependencies
