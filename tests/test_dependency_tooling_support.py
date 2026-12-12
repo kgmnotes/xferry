@@ -118,7 +118,7 @@ def _pinned_version(requirement: Requirement) -> Version:
 
 @pytest.mark.parametrize(
     ("package", "fixed_version"),
-    [("filelock", "4.2.4"), ("virtualenv", "21.14.13")],
+    [("filelock", "4.3.0"), ("virtualenv", "21.14.13")],
 )
 def test_security_constraints_require_fixed_toolchain_versions(
     package: str, fixed_version: str
