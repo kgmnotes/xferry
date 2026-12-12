@@ -1,29 +1,43 @@
 # xferry
 
-`xferry` is a controlled HTTP toolkit for Secure Web Gateway testing. It
-combines file transfer, custom HTTP methods, a Secure Notepad, and transport
-experiments in one local web UI and HTTP API.
+xferry lets you transfer files, inspect HTTP requests and export results when
+testing a Secure Web Gateway. Start on your computer to learn the interface.
+To test a gateway, use a client whose route to the server crosses that gateway.
 
 !!! warning "Authorized testing only"
-    Use systems and data you own or are authorized to test. An external
-    deployment needs the full controls in the [security policy](security.md).
+    Use systems and data you own or are authorized to test. Before exposing a
+    service, review the [security policy](security.md#external-exposure-baseline).
 
 ## Start here
 
-- [Choose portable, managed Linux, or container installation](quick-start.md)
-- [Check the managed Linux support matrix](managed-hosts.md)
-- [Choose a test workflow](scenarios.md)
-- [Use a disposable SSH tunnel](disposable-ssh-tunnel.md)
-- [Manage data and process lifecycle](operations.md)
-- [Configure a public-direct deployment](public-direct.md)
-- [Integrate with the HTTP and WebSocket API](api.md)
-- [Look up generated CLI help](cli-reference.md)
+- [Install with pipx](quick-start.md#install-the-cli) and [run locally](quick-start.md#run-once)
+  without a VPS or domain. [Send a file](quick-start.md#send-a-first-file) in the browser or with curl.
+- [Run a Linux service](quick-start.md#persistent-linux-service) on a
+  [supported host](managed-hosts.md) or [start a container](quick-start.md#container-through-setup).
+- [Set up public HTTPS](public-direct.md) or [use a temporary SSH tunnel](disposable-ssh-tunnel.md).
 
-The CLI is installed and removed with pipx. A persistent deployment uses the
-same setup and lifecycle commands for a signed Linux service or a container
-pinned by image digest. Manifests identify deployments; foreground profiles use
-`run --config FILE`. Contributor source builds are documented separately.
+Check the installed CLI with `xferry --version` and the running server with
+[`PING`](api.md#ping). The source tree can be ahead of the
+[package on PyPI](https://pypi.org/project/xferry/). The
+[testing channel](testing-channel.md) offers opt-in previews.
 
-Start with the [developer guide](developer-guide.md) for source navigation and
-focused tests. Developer reference material includes the [architecture](architecture.md),
-[frontend contract](frontend-contract.md), and [active ADR set](ADR/README.md).
+## Use and maintain xferry
+
+| Goal | Guide |
+| --- | --- |
+| Run method checks and transport experiments, export results or work with notes | [Common scenarios](scenarios.md) |
+| Resume an encrypted upload or recover a download | [Encrypted transfers](encrypted-transfers.md) |
+| Choose a shared directory or find private data | [Settings and files](settings.md#files-and-private-state) |
+| Check a deployment, update it or roll back | [Operations](operations.md) and [upgrade notes](migration.md) |
+| Protect data or recover a deployment | [Backups](backup-restore.md) and [incident response](incident-response.md) |
+
+## Automate and develop
+
+- Use the [CLI reference](cli-reference.md) and [HTTP and WebSocket API](api.md)
+  to script checks.
+- Read [browser workflow status](frontend-contract.md#workflow-status-for-automation)
+  before invoking an action. The [state machine map](state-machines.md) describes
+  transitions, recovery and tests.
+- Start with the [developer guide](developer-guide.md) for source navigation.
+  See the [architecture](architecture.md) and [decision records](ADR/README.md)
+  for design constraints.

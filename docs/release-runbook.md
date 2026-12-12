@@ -1,6 +1,6 @@
 # Production Release Runbook
 
-Preview development and manual VPS acceptance follow the
+Preview development and manual acceptance follow the
 [testing channel guide](testing-channel.md). Before a production tag, select the
 accepted preview in `packaging/channels.toml` and pass its acceptance/source-diff
 preflight. Functional changes after that preview require another test cycle.
@@ -9,6 +9,18 @@ This runbook prepares a production release. It is not permission to publish.
 Record the owner-selected exact version `vX.Y.Z` and source before creating
 the production tag. The tag starts automatic preparation; the single protected
 signer approval authorizes publication of the resulting verified candidate.
+
+## Check publication status
+
+Locate the exact tag and commit in [Production Release](https://github.com/kgmnotes/xferry/actions/workflows/release-production.yml).
+Use the job results for that run and attempt to distinguish these stages.
+
+| Observation | Meaning and next step |
+| --- | --- |
+| Tag exists, `sign-assets` is waiting | The candidate still requires an independent reviewer in `production-release`. The actor who requested deployment cannot approve it. Keep the existing run and tag. |
+| Signing succeeded, publishers are running | Check each channel separately. The GitHub Release stays draft while PyPI and GHCR are verified. Follow [incident response](incident-response.md) if publication stops partway through. |
+| Public assets exist | Verify the exact [PyPI version](https://pypi.org/project/xferry/#history), image digest and [GitHub Release](https://github.com/kgmnotes/xferry/releases). Check `post-managed`, `final-gate` and the overall run conclusion. |
+| Production run succeeded | Dispatch [Documentation Pages](https://github.com/kgmnotes/xferry/actions/workflows/docs-pages.yml) separately with the successful run ID. A documentation build on `main` alone leaves the public site unchanged. |
 
 ## Audience and Scope
 
@@ -271,9 +283,9 @@ Use this order so a partial release has a clear recovery point.
    bytes, anonymous GHCR access, and authenticated full public managed evidence
    before the protected `github-pages`
    deployment job receives its Pages permissions. The release source must
-   match `main`, or differ only by documentation changes. Remove the staged
-   availability notices only after these public checks pass. No signing secret
-   is used by the documentation workflow.
+   match `main`, or differ only by documentation changes. After deployment,
+   check the published home page, quick start and version in the CLI reference
+   against the intended commit. The documentation workflow uses no signing secret.
 
    A green job name or an exported verification-result JSON file is not enough.
    The Pages verifier retrieves exactly
@@ -310,8 +322,10 @@ an old tag and never switches to a mutable alias.
 - Portable: notify users to install the previous exact version with pipx after
   the current version is yanked or withdrawn according to the incident matrix.
 - Container: notify operators to pin the previous recorded digest.
-- Managed Linux: use `sudo xferry rollback` or
-  `sudo xferry rollback --to X.Y.Z` after confirming the target remains trusted.
+- For a managed instance, run `xferry rollback --instance ID --dry-run` as the
+  deployment operator. Confirm the trusted target, then follow
+  [update and rollback](operations.md#update-or-roll-back). The CLI requests
+  native elevation when needed.
 - Documentation: mark the affected version withdrawn, keep evidence public, and
   point operators to the retained recovery version.
 

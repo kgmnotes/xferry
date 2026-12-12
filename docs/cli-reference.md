@@ -1,7 +1,15 @@
 # CLI reference
 
-This page is generated from the real English command dispatcher. Run
-`python tools/render_contracts.py --write` after changing CLI help.
+This page shows the English help generated from this source revision.
+Check `xferry --version` and `xferry COMMAND --help` on the machine where
+you run the CLI. A published package may offer different flags or defaults.
+A version shown in help does not guarantee that its release assets exist.
+
+Use [Quick start](quick-start.md) to install the CLI, [Settings](settings.md)
+to select a profile or deployment, and [Operations](operations.md) to interpret
+status and recovery results. For a preview, follow the [testing channel](testing-channel.md).
+
+Contributors can regenerate the help with `python tools/render_contracts.py --write`.
 
 <!-- BEGIN GENERATED: xferry-contracts/cli-reference -->
 ## `xferry --help`

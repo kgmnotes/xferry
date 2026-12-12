@@ -42,19 +42,20 @@ The built-in browser UI, bundled examples, and operator-owned scripts are
 reference consumers of this unversioned surface, not an official SDK or a public
 client support program with broader compatibility guarantees.
 
-There is no global idempotency key in the unversioned XFerry 0.x API. Read-only methods (`GET`, `HEAD`,
-`FETCH`, `INFO`, `PING`, and `OPTIONS`) are the safest retry targets. Mutating
-methods can create, replace, delete, or clear state before a client observes a
-timeout. Retrying a mutating request should use a stable filename or note ID
-when the endpoint supports one, then confirm final state with `INFO`, `FETCH`,
-`NOTE /notes?action=list`, or `NOTE /notes/{id}?action=load`.
-`X-Request-Id` is correlation-only, whether supplied by the client or generated
-by the server; it is never an idempotency key.
+XFerry has no global idempotency key. `X-Request-Id` and WebSocket `request_id`
+correlate requests and responses. A timeout can occur after a write succeeds.
 
-NOTE IDs are exactly 32 lowercase hexadecimal characters. For an idempotent
-NOTE create/retry, send a stable `id` with `create_if_missing: true` in either
-the HTTP save body or WebSocket save `input`. WebSocket `request_id` correlates
-one request and response but is not stored, replayed, or used for deduplication.
+- For Basic and Advanced uploads, check `INFO` before resending. Reusing a
+  filename can create a second file with a collision suffix. Compare the
+  downloaded bytes if the listing alone cannot identify the upload.
+- For NOTE saves, send a stable `id` (32 lowercase hexadecimal characters)
+  with `create_if_missing: true` in the HTTP body or WebSocket save `input`.
+  This targets the same note on retry. An existing note is updated, so check
+  `NOTE /notes/{id}?action=load` before replaying an older edit.
+- For encrypted transfers, check the partial and completed records for the
+  original ID before deciding whether to resume.
+- A `GET` or `HEAD` can consume a one-shot SMUGGLE URL even if the response
+  never reaches the client. Generate a new URL if needed.
 
 Transport-layer failures are distinct from handler responses. Some
 receive-layer framing failures close the TCP connection before an HTTP response
@@ -79,12 +80,10 @@ and Advanced session control and data errors. `HEAD` selects the corresponding G
 status and representation headers but sends no body.
 The stable shared/global `internal_error` code documents handler failures that return HTTP 500.
 
-Some receive/framing failures occur before an HTTP response exists, including
-unsupported `Transfer-Encoding`, conflicting or invalid `Content-Length`, a
-declared length over the configured cap, receive timeouts, and a receive hard
-cap breach. Those cases may close the connection. After a successful WebSocket
-upgrade, protocol failures use WebSocket close frames and the intentional NOTE
-WebSocket message shapes remain documented in their separate section.
+Unsupported `Transfer-Encoding`, conflicting or invalid `Content-Length`,
+oversized headers and receive timeouts can close the connection without an
+HTTP response. After a successful WebSocket upgrade, protocol failures use
+WebSocket close frames. The NOTE section documents WebSocket message formats.
 
 ---
 
@@ -135,7 +134,8 @@ alias, or wider runtime authority.
 ## Request Framing and Caps
 
 The receive layer enforces protocol framing before handler dispatch. Header
-validation, Host admission and Basic Auth run before body allocation and reading.
+validation, Host admission and Basic Auth run before body reservation and
+reading any remaining body bytes.
 
 TCP connections (32), TLS handshakes (2), short computations (4), transfers (4)
 and WebSockets (8) have independent admission limits. Idle keep-alive and
@@ -160,14 +160,14 @@ up to 2 seconds. Idle HTTP keep-alive expires after 5 seconds.
 - Incomplete WebSocket frames are capped by
   `--websocket-frame-idle-timeout SECONDS` (`5` seconds by default). Timeout
   failures close the WebSocket with protocol close code `1002`.
-- Aggregate disk usage under `uploads/` is controlled separately with optional
+- Aggregate disk usage in `files_dir` is controlled separately with optional
   `--upload-storage-limit MB`, `--upload-file-limit N`, and
   `--upload-reserve-free MB` limits. A value of `0` disables each aggregate
   limit.
 - Encrypted Notepad blobs under `notes/` are capped by
   `--note-storage-limit MB` and `--note-count-limit N` (`256` MiB and `1000`
   notes by default). A value of `0` disables each aggregate Notepad limit.
-- Generated one-shot SMUGGLE pages are retained under `uploads/` only within
+- Generated one-shot SMUGGLE pages in `files_dir` have separate limits set by
   `--smuggle-temp-age SECONDS`, `--smuggle-temp-file-limit N`, and
   `--smuggle-temp-storage-limit MB` (`3600` seconds, `32` files, and `128` MiB
   by default). A value of `0` disables the corresponding retention limit.
@@ -175,11 +175,13 @@ up to 2 seconds. Idle HTTP keep-alive expires after 5 seconds.
   the server does not decode chunked request bodies.
 - Invalid, negative, or conflicting duplicate `Content-Length` values are
   rejected. Duplicate identical `Content-Length` values are accepted.
-- Receive-layer framing failures may close the connection before an HTTP error
-  response is built, except aggregate body-memory budget exhaustion, which
-  returns a JSON `503`. Rejections are counted under `metrics.receive`.
+- The server sends `413` for a declared body over the route cap and `503` for
+  body-memory budget exhaustion, then closes the connection. Other framing
+  failures can close the connection without a response. Rejections are counted
+  under `metrics.receive`.
 
-For file streams the server validates the open file before sending headers.
+File and iterator streams use `Connection: close`. For file streams the
+server validates the open file before sending headers.
 After the first socket write begins, an error ends the connection. Clients
 must check the received length against `Content-Length` before accepting a
 download. A partial response cannot establish the outcome of a mutation.
@@ -225,7 +227,7 @@ wildcards, CIDRs, URLs, schemes, ports, userinfo, paths, queries, and fragments.
 
 ## GET
 
-Serve the bundled web UI, bundled static assets, and user files from `uploads/`.
+Serve the bundled web UI, bundled static assets, and user files from `files_dir`.
 
 **Request:**
 ```
@@ -233,8 +235,9 @@ GET /uploads/path/to/file HTTP/1.1
 ```
 
 `GET /` and `GET /index.html` serve the built-in UI. `GET /static/...` serves
-the built-in UI assets. Other file paths are resolved inside `uploads/`;
-`/file.txt` and `/uploads/file.txt` both target `<root>/uploads/file.txt`.
+the built-in UI assets. The HTTP prefix `/uploads/` maps directly to the
+configured files folder. With `files_dir = /srv/share`, both `/file.txt` and
+`/uploads/file.txt` target `/srv/share/file.txt`.
 
 **Response:** File contents with appropriate `Content-Type`. Bundled HTML files
 include `Content-Security-Policy`. Ordinary uploaded HTML, SVG, and XHTML
@@ -255,14 +258,15 @@ The remaining inline style allowance is limited to current UI progress widgets.
 
 ## HEAD
 
-Returns the same headers as GET but with no response body. Useful for checking file existence and metadata without transferring content.
+For ordinary files, check existence and metadata without transferring content.
+For a registered SMUGGLE URL, `HEAD` consumes the one-shot response.
 
 **Request:**
 ```
 HEAD /uploads/path/to/file HTTP/1.1
 ```
 
-**Response:** Same status code and headers as GET (200 or 404), empty body.
+**Response:** The corresponding GET status and representation headers with an empty body.
 
 **Status codes:** `200` OK, `304` Not Modified (if ETag matches), `404` Not Found
 
@@ -293,7 +297,7 @@ The bundled UI therefore sends them as `/api/`, `/file/`, and `/upload/`;
 these compatibility forms still resolve the final segment as the URL filename.
 
 The selected request target is independent of the publication path. A
-successful upload is still stored in `uploads/` and returned as
+successful upload is stored directly in `files_dir` and returned as
 `/uploads/<normalized-name>`.
 
 The UI's **Declared MIME** selector offers Auto, `application/octet-stream`,
@@ -371,7 +375,7 @@ are not top-level response fields or optional response mirrors.
 
 ## DELETE
 
-Delete a file from `uploads/`. Only files inside `uploads/` can be deleted.
+Delete a file from `files_dir`. This includes files placed there outside XFerry.
 To clear the upload workspace, use the explicit clear flag; plain
 `DELETE /uploads` still rejects directory deletion.
 
@@ -407,11 +411,18 @@ DELETE /uploads?clear=true HTTP/1.1
 }
 ```
 
-Hidden service files such as `.gitkeep` are preserved. Current notepad storage
-lives in the separate top-level `notes/` directory; `uploads/notes/` is treated
-as ordinary upload content.
+Clear preserves hidden entries at the top level, including `.gitkeep` and
+`.xferry-encrypted/`. It recursively deletes visible directories. A directory
+named `notes/` in the files folder is ordinary content. Secure Notepad stores
+its records separately in private state.
 
-**Status codes:** `200` OK, `403` Outside uploads/, `404` Not Found, `400` Cannot delete directory
+Clear can partially succeed. On `500 clear_failed`, `error.details` includes
+`deleted_files`, `deleted_dirs`, `preserved` and `failures`. Each failure
+identifies a top-level `name` and `reason`. Refresh `INFO /uploads/` before
+retrying because another clear will also affect newly added files.
+
+**Status codes:** `200` OK, `400` invalid path, query or directory deletion,
+`403` forbidden path, `404` not found, `500` deletion or clear failed.
 
 ---
 
@@ -435,8 +446,7 @@ FETCH /uploads/file.txt HTTP/1.1
 ## INFO
 
 Directory listing as JSON. Supports pagination via query parameters. Paths are
-always resolved inside `uploads/`; `/` and `/uploads/` both describe the upload
-workspace.
+resolved inside `files_dir`. Both `/` and `/uploads/` describe the files folder.
 
 **Request:**
 ```
@@ -758,9 +768,10 @@ Worker failures are counted in `worker`, and accepted WebSocket upgrades are
 counted in `websocket`, not in request-response aliases.
 
 `storage.usage` is refreshed with exact filesystem scans when `PING` or
-`GET /metrics` builds its snapshot. `uploads` is aggregate regular-file usage
-under `uploads/`, including generated SMUGGLE artifacts because they consume
-the same volume; `smuggle_temp` is the generated-artifact subset. `notes`
+`GET /metrics` builds its snapshot. `uploads` counts regular files in `files_dir`,
+including encrypted partials, completed ciphertext and generated SMUGGLE
+artifacts. It excludes symlinks and temporary upload staging files.
+`smuggle_temp` is the registered generated-artifact subset. `notes`
 counts encrypted `.enc` blobs and their bytes, not metadata sidecars.
 
 `storage.quota_denials` uses only closed labels: upload byte/file/free-space/
@@ -905,7 +916,7 @@ empty file. `ciphertext_size` is `plaintext_size + chunk_count * 16`.
 | `GET /_xferry/encrypted-uploads/{id}` | `200 {"encrypted_upload": {...}}` for a partial upload |
 | `DELETE /_xferry/encrypted-uploads/{id}` | `200 {"deleted_encrypted_upload": {"id": "..."}}` |
 | `PUT /_xferry/encrypted-uploads/{id}/chunks/{index}` | `201` when stored, `200` for an identical retry; body contains `encrypted_chunk` |
-| `POST /_xferry/encrypted-uploads/{id}/complete` | `200` with `encrypted_file.completed=true|false` |
+| `POST /_xferry/encrypted-uploads/{id}/complete` | `200` with `encrypted_file.completed` set to `true` or `false` |
 | `GET /_xferry/encrypted-files` | `200 {"encrypted_files": [...]}` |
 | `GET /_xferry/encrypted-files/{id}` | `200 {"encrypted_file": {...}}` for a complete file |
 | `DELETE /_xferry/encrypted-files/{id}` | `200 {"deleted_encrypted_file": {"id": "..."}}` |
@@ -933,15 +944,26 @@ Create uses `Content-Type: application/json` and exactly these request fields:
 
 A chunk request uses `Content-Type: application/octet-stream`, carries exactly
 one chunk ciphertext plus tag, and supplies its 32-byte MAC as the single
-`X-XFerry-Chunk-MAC` header. Identical create, chunk, and completion retries
-are idempotent. A different manifest for an existing ID or different bytes/MAC
-for an acknowledged chunk is a conflict. Completion succeeds only after every
-chunk is durably acknowledged and transitions `partial -> committing ->
-complete`. Reading or listing a committing upload can finish an interrupted
-commit. Each DELETE checks the requested state and removes its data under
-one lock. A partial-upload DELETE that loses a race with completion returns
-`404` and leaves the completed file intact. Check the completed-file endpoint
-before interpreting that response as cancellation.
+`X-XFerry-Chunk-MAC` header. While the record exists, identical create and
+chunk retries return `200` even after completion. A different manifest for
+an existing ID or different bytes or MAC for an acknowledged chunk is a
+conflict. Replaying an acknowledged chunk does not refresh its expiry time.
+
+Once every chunk is durable, completion moves the record through
+`partial -> committing -> complete`. The internal `committing` state is
+recoverable on startup, lookup or listing. The first successful commit
+returns `completed: true`. Retrying after publication or recovery returns
+`completed: false` with the completed record.
+
+The two collection reads are separate snapshots. If a partial disappears,
+check `GET /_xferry/encrypted-files/{id}` and compare the manifest before
+deciding to restart. Confirm that encrypted transfers are enabled in `PING`
+before treating any `404` as evidence of absence.
+
+Each DELETE checks the requested state and removes its data under one lock.
+If completion wins, the partial DELETE returns `404` and leaves the completed
+file intact. Deleting that file requires a separate explicit request to the
+completed-file route.
 
 The browser stores the original encrypted manifest and a non-secret IndexedDB
 nonce journal. Before first encrypting each content chunk it durably commits
@@ -983,12 +1005,14 @@ streams from an opened, size-checked regular-file descriptor and stops at the
 chunk boundary.
 
 The browser authenticates fetched chunks before retaining ciphertext in its
-private Origin Private File System (OPFS) cache. A restored download requires
-the password and an output location again, verifies cached chunks, and fetches
-only missing chunks. Plaintext is written through the File System Access API
-and is never stored in the recovery cache. Network or filesystem failure aborts
-the output stream while keeping verified ciphertext for retry. Success is
-reported after the output stream closes; then its recovery cache is deleted.
+Origin Private File System (OPFS) cache. A restored download requires the
+password and an output location again. The browser verifies cached chunks
+and fetches missing or corrupt chunks. It writes plaintext through the
+File System Access API and never stores it in the recovery cache. Network
+or filesystem failure aborts the output stream while keeping verified
+ciphertext for retry. Success is
+reported after the output stream closes. A later cache cleanup failure
+raises a warning and leaves the saved file intact.
 Inactive cache entries older than seven days are deleted when the app next
 opens, or manually through the cache-clear action. Cleanup is not guaranteed
 while the site is closed. The encrypted cache needs roughly one additional
@@ -1004,7 +1028,9 @@ JSON body:
 The endpoint accepts only effective HTTPS or a direct loopback peer. It
 authenticates encrypted metadata before sending response headers, streams and
 authenticates each chunk, never creates a plaintext file, and neither persists
-nor logs `content_key`. Supplying the key intentionally moves plaintext and key
+nor logs `content_key`. If a chunk fails authentication after headers have
+been sent, the connection closes early. Discard any incomplete output.
+Supplying the key intentionally moves plaintext and key
 trust to the server for that response. A password, `K_resume`, or any extra
 field is invalid.
 
@@ -1035,17 +1061,17 @@ occur before route dispatch. Create JSON is capped at 16 KiB, decrypt JSON at
 replace the ordinary `--max-size` cap for enabled encrypted-transfer routes and
 are applied before the general request receiver allocates a large body.
 
-Enabling encrypted uploads requires at least two workers. The body admission
-budget must hold two maximum ciphertext chunks (`16 MiB + 32 bytes`); an
-omitted budget is raised to that floor automatically. Because the CLI accepts
-whole MiB, an explicit `--body-memory-budget` must be at least `17`.
+The body admission budget must hold two maximum ciphertext chunks
+(`16 MiB + 32 bytes`). XFerry applies this minimum automatically when the
+budget is omitted. The CLI accepts whole MiB, so an explicit
+`--body-memory-budget` must be at least `17`.
 
 See [ADR-012](ADR/ADR-012-encrypted-streaming-transfers.md) for the key
 custody and persistence decision.
 
 ## SMUGGLE
 
-Create a temporary same-origin HTML/SVG/XML artifact for a file in `uploads/`.
+Create a temporary same-origin HTML/SVG/XML artifact for a file in `files_dir`.
 The SMUGGLE request returns JSON with a temporary URL; clients then open or
 download that URL to receive the generated artifact. The source file,
 one-shot artifact, and extracted file are three separate things: changing the
@@ -1199,12 +1225,13 @@ event token rather than one of the selected method's built-in events. It is
 
 **Headers:** `Content-Type: application/json`
 
-`artifact.url` contains the relative path for a follow-up request that
-returns the one-shot artifact with the file data
-embedded in the selected payload format. The first `GET`, `HEAD`, or matching
-conditional request consumes and deletes the temporary artifact; browser
-preloads, link scanners, or manual `HEAD` checks can therefore consume it before
-the intended user opens it. Regenerating creates another independent one-shot
+`artifact.url` is the relative path to the generated page. The first `GET`
+or `HEAD` claims the page exclusively, even for a conditional `304` response.
+A competing request receives `404`. Cleanup runs when the response finishes
+or fails. If removal fails, the page stays unavailable to `GET` and `HEAD`
+while cleanup awaits another attempt. Browser preloads, link scanners and
+manual `HEAD` checks can therefore consume a page before the intended user
+opens it. Regenerating creates another independent one-shot
 URL and does not invalidate any older URL that has not yet been consumed,
 expired, or pruned. The server also prunes retained temporary artifacts by age,
 count, and generated artifact bytes before admitting a new SMUGGLE artifact.
@@ -1264,10 +1291,11 @@ Secure Notepad uses client-side encrypted note blobs. Clients derive an
 AES-256-GCM key through ECDH, and the server stores only opaque encrypted data
 plus note metadata. The feature uses the runtime `cryptography` dependency and
 fails closed with `501 feature_unavailable` if that backend is unavailable.
-Notes live in the separate top-level `notes/` directory as `<id>.enc` and
-`<id>.meta.json` pairs, alongside `uploads/` rather than inside it.
+Notes live in `<state_dir>/notes/` as `<id>.enc` and `<id>.meta.json` pairs,
+outside the shared files folder.
 
-The `data` field is encrypted client-side and stored as an opaque base64 blob.
+The `data` field carries base64-encoded ciphertext. The server decodes it
+and stores the encrypted bytes in `<id>.enc`.
 IDs, titles, timestamps, sizes, and the optional audit session marker are
 plaintext metadata visible to the server and to operators who can read
 `notes/*.meta.json`.
@@ -1295,9 +1323,11 @@ encrypted blobs are capped by
 `--note-storage-limit MB` and `--note-count-limit N` before any note temp files
 are created. These limits apply to `NOTE /notes?action=save` and WebSocket
 `save`, independently of HTTP `--max-size` and the WebSocket message limit.
-Per-note over-limit saves return `413 payload_too_large`; aggregate quota
-failures return `507 storage_quota_exceeded`. Failures leave existing note
-files unchanged and do not publish partial note state.
+Per-note over-limit saves return `413 payload_too_large`. Aggregate quota
+failures return `507 storage_quota_exceeded`. Both leave existing note files
+unchanged. HTTP and WebSocket operations share a lock while reading or
+replacing the pair. On a write failure, the server attempts to restore the
+previous pair. Check the note after a `500` or a lost response.
 
 ### Exact HTTP routes and request IDs
 
@@ -1552,8 +1582,8 @@ NOTE /notes/0123456789abcdef0123456789abcdef?action=delete HTTP/1.1
 
 ### NOTE /notes?action=clear: clear all notes
 
-Deletes all user-visible entries from the separate `notes/` directory. Files in
-`uploads/` are not touched.
+Deletes all user-visible entries from `<state_dir>/notes/`. Files in
+`files_dir` are untouched.
 
 **Request:**
 ```
@@ -1572,7 +1602,9 @@ NOTE /notes?action=clear HTTP/1.1
 }
 ```
 
-Hidden files inside `notes/` are preserved.
+Hidden top-level entries are preserved. A `500 clear_failed` response can
+indicate partial success. Review the counts and `failures` in `error.details`
+and list the remaining notes before retrying.
 
 **Status codes:** `200` OK, `500` Clear failed, `501` Secure Notepad crypto backend unavailable
 
@@ -1849,7 +1881,7 @@ scripts, and other clients. Only the
 `X-XFerry-Advanced-Session` header selects Advanced routing and parsing. A
 request without that header follows the normal XFerry API; a request with it
 never silently falls back when its token, authorization, prefix, method, or
-payload is invalid. Advanced writes remain limited to `uploads/`.
+payload is invalid. Advanced writes remain limited to `files_dir`.
 
 ### Advanced session API
 

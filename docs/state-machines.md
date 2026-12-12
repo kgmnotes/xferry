@@ -20,7 +20,9 @@ arrows below describe behavior. Only the field names documented in the
    success, cancellation, timeout and failure. Test a second completion.
 
 For browser automation, read `XferryApp.getWorkflowStatus(name)` and use
-`XferryApp.describe().workflows` for command discovery. For deployments,
+`XferryApp.describe().workflows` for command discovery. The
+[workflow status reference](frontend-contract.md#workflow-status-for-automation)
+lists phase keys, counts and actions for each workflow. For deployments,
 read `xferry status --instance ID --json` and the operation result. Recheck after
 a mutation. Never infer success from an enabled control, a progress message,
 an empty list following an error, or a lost connection.
@@ -41,7 +43,7 @@ Each row describes one independently changing part of the application.
 | Requests and previews, `requests.js` | Prepare → send → response or error. Method availability, the single request and the batch guard dispatch. Preview and response views have separate phases. | `test_request_demo_safety.py`, `request-matrix` |
 | Batch, rerun and export, `requests.js` | Run all or rerun issues → running → optionally stopping → stopped or complete. Finish the current check, even if it is the last one. Matrix history, current execution counters and unrun checks are separate. Export only settled results. | `test_request_batch_stop.py`, `request-matrix` |
 | Ordinary downloads, `requests.js` | Each request owns its progress row until load, failure, timeout or abort. The shared overlay stays visible until the last row settles. | `test_ui_transitions.py`, `files` |
-| File browsing, `files.js` | Browse → loading → complete, empty, stale or error. Only the latest generation updates the listing. Search, sort and selection project the last successful listing. | `test_files_directory.py`, `files` |
+| File browsing, `files.js` | Browse → loading → complete, stale or error. An empty directory completes with zero items. Only the latest generation updates the listing. A failed refresh can leave a stale list with actions disabled. | `test_files_directory.py`, `files`, `recovery` |
 | Details and destructive operations, `files.js` | Select → cache hit or fetch details → show, close or supersede. Confirm deletion or clearing → mutate → refresh. Serialize competing mutations and retain failure information on partial success. | `test_files_action_disclosures.py`, `test_ui_transitions.py`, `files` |
 | Advanced session, `advanced-routing.js` | Inactive → creating or checking → active → expire, revoke or invalidate. Timers and responses belong to a generation. The server rechecks ownership and expiry. | `test_advanced_routing_control.py`, `advanced-session` |
 | Advanced preview and dispatch, `opsec.js`, `advanced-compiler.js` | Select → normalize → compile → ready or invalid. Only the current selection and session may dispatch. A send or retry owns the dispatch until settlement. | `test_ui_transitions.py`, `advanced-constructor-profiles` |
@@ -54,15 +56,16 @@ Each row describes one independently changing part of the application.
 
 `encrypted-transfer.js` owns the foreground workflow. The network, persistence
 and crypto services own transport retries, browser journals and cryptographic
-operations. A pending deletion can coexist with a foreground transfer.
+operations. `counts.queued` counts waiting files. `phases.transfer` describes
+the foreground operation. A deletion can remain pending while a different
+file transfers.
 
 ```text
-queued -> preparing -> uploading -> finalizing -> complete
-                         |    ^
-                         v    |
-                       paused +-- verify source, journal and remote state
-                         |
-                         +--> canceling -> canceled / pending-delete / already complete
+upload          preparing -> uploading -> finalizing -> complete
+pause / resume  pausing -> paused -> verifying -> uploading
+cancel locally  canceling -> canceled
+cancel partial  canceling -> pending-delete -> canceled or complete
+deletion        idle -> deleting -> idle or pending
 
 server   partial -> committing -> complete
            |                          |
@@ -125,13 +128,13 @@ running service are different observations.
 
 | Workflow and owner | Transitions, guards and recovery | Checks |
 | --- | --- | --- |
-| Menu, `wizard.py`, `interactive.py`, `terminal.py` | Select instance → observe → choose the primary action → reobserve. Arrow-key and numbered menus share action selection. Back and cancel can exit before applying. | `test_interactive_wizard.py`, `test_interactive_pty.py` |
+| Menu, `wizard.py`, `interactive.py`, `terminal.py` | Select instance → observe → choose the primary action. The enhanced menu observes again after dispatch. The plain menu returns the action's exit code. Back and cancel can exit before applying. | `test_interactive_wizard.py`, `test_plain_wizard_transitions.py`, `test_interactive_pty.py` |
 | Settings, `xferry/settings.py`, `configuration.py`, `compiler.py` | Resolve sources → edit draft → validate whole profile → review → apply or discard. Restore previous settings on failed health validation. | `test_settings.py`, `test_configuration_workflow.py` |
 | Selection and ownership, `instances.py`, `deployment.py`, `managed_state.py` | Discover index entries → select unambiguously → validate manifest, resources and share identity → observe absent, incomplete, stopped, running, retained or broken. Recheck under the mutation lock. | `test_deployment_metadata_io.py`, `test_backend_lifecycle.py` |
 | Setup and recovery, `application.py`, `setup.py`, `native_backend.py`, `compose_backend.py` | Plan → validate → provision or reuse retained resources → activate → health check. Failed setup may require repair. Inspect status and doctor before another attempt. | `test_management_setup.py`, `test_backend_lifecycle.py` |
 | Credentials and storage changes, `credentials.py`, `storage_rebind.py` | Validate ownership → stage change → activate and verify or restore. Keep passwords out of machine-readable results. Reconcile encrypted sidecars before rebinding a folder. | `test_storage_rebind.py`, `test_management_application_cli.py` |
 | Service control, `service.py`, backend adapters | Start, stop or restart → check supervisor and health separately. Unknown observations require diagnosis. | `test_management_service.py`, `test_backend_lifecycle.py` |
-| Uninstall and purge, `removal.py`, backend adapters | Preview removal, retention and uncertainty → confirm purge → recheck ownership → remove runtime or purge owned state. Preserve the external share. Review a changed plan again. | `test_backend_lifecycle.py`, `test_management_releases.py` |
+| Uninstall and purge, `removal.py`, backend adapters | Preview removal, retention and uncertainty → confirm purge → recheck ownership → remove runtime or purge owned state. Preserve the shared folder. Native purge also preserves the original `files` directory after remapping. Review a changed plan again. | `test_backend_lifecycle.py`, `test_management_releases.py` |
 | Updates and rollback, `release_verifier.py`, `releases.py`, `compose_backend.py` | Verify target → stage → switch → check exact health → commit or restore. Incomplete restoration requires inspecting the active version. | `test_management_releases.py`, `test_native_release_application.py` |
 | Progress and interruption, `progress.py`, `cli.py` | Stage running → done or failed. Observer faults do not decide the outcome. Interruption while applying can leave changes. Consult the result code and suggested checks. | `test_operation_progress.py`, `test_management_application_cli.py` |
 | Distribution, `tools/production_release.py` and release workflows | Verify candidate provenance and identities → promote matching artifacts → verify published identities. Inspect existing release state before resuming an interrupted publication. | `test_candidate_promotion.py`, `test_production_release_state.py` |

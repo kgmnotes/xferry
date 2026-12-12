@@ -3,72 +3,122 @@
 ## Portable lifecycle
 
 `xferry run` reads the saved foreground profile. Explicit launch options override
-it. Stop with `Ctrl+C`. Use pipx to maintain the CLI itself:
-
-```console
-pipx upgrade xferry
-pipx uninstall xferry
-```
-
-The stable files and private-state directories survive removing the pipx package.
-A running foreground process needs a restart after changing its configuration.
+it. Stop with `Ctrl+C`. After changing the profile, restart the process.
 Use `xferry config --config FILE` to edit another foreground profile.
+
+For a pipx installation, upgrade the CLI with `pipx upgrade xferry`.
+To remove the CLI, use `pipx uninstall xferry`. The files and private-state
+directories survive removal.
 
 ## Managed Linux lifecycle
 
-The [supported hosts](managed-hosts.md) use the same commands as generated Docker
-deployments. When necessary, the CLI hands off to sudo before configuration:
+Native services on [supported hosts](managed-hosts.md) and generated Docker
+deployments share the commands below. Run them as the operator who created
+the deployment. The CLI requests sudo for privileged native operations.
+Use the deployment ID from setup in place of `ID`. If only one deployment
+is registered, `xferry status` shows its ID. For multiple deployments, select
+one interactively or supply `--instance ID` explicitly in scripts.
 
 ```console
-xferry status
-xferry logs --lines 100
-xferry stop
-xferry start
-xferry restart
-xferry doctor --deep
+xferry status --instance ID --json
+xferry doctor --instance ID --skip-network --json
+xferry logs --instance ID --lines 100
 ```
 
-`xferry config` opens the settings wizard. Scripted changes validate the entire
-result and apply automatically if the server is running:
+Read `state.state` in the status result before making a change.
+
+| State | Next step |
+| --- | --- |
+| `running` | Check authenticated readiness with `xferry doctor --instance ID --deep --json`. |
+| `stopped` | Use `xferry start --instance ID` when ready to serve. A stopped deployment can pass local diagnostics. |
+| `retained` | Check the saved configuration and credentials. Use `xferry setup --backend native --instance ID --dry-run` or `xferry setup --backend docker --instance ID --dry-run` on the original channel, then repeat without `--dry-run` to resume. |
+| `incomplete` or `broken` | Inspect the reported detail and logs. Check the unit or Compose bundle and restore missing files from a consistent backup before retrying. |
+| `absent` | `xferry status` found no deployment. Check the operator account and manifest location before creating another deployment. |
+
+For a retained testing build, use its matching preview controller and include
+`--channel testing` during setup. See [testing recovery](testing-channel.md).
+Use `xferry stop --instance ID` to take a service offline without removing it.
+After `xferry restart --instance ID`, check readiness again.
+
+### Configure a deployment
+
+`xferry config --instance ID` opens the settings wizard. Scripted changes
+validate the entire result and apply automatically if the server is running.
 
 ```console
-xferry config set max_size_mb=200 --dry-run
-xferry config set max_size_mb=200
-xferry config check
+xferry config set max_size_mb=200 --instance ID --dry-run
 ```
 
-An unsuccessful health check restores the previous configuration. A stopped
-server stays stopped. Changing the files folder does not move existing files;
-encrypted payloads and their private sidecars must remain consistent.
+Review the preview before applying the change.
 
-Existing installations follow the [upgrade notes](migration.md); unsupported
-configuration and deployment schemas are rejected without changing their state.
-Choose an exact published version for ordinary updates; replace `VERSION` below:
+```console
+xferry config set max_size_mb=200 --instance ID
+xferry config check --instance ID
+```
+
+If activation fails, xferry attempts to restore the previous configuration.
+Check the result and run diagnostics if restoration is incomplete. A stopped
+server stays stopped. A native folder change leaves existing files in place
+and is refused when encrypted upload journals exist. Docker requires an
+explicit storage migration. Keep encrypted payloads and sidecars together.
+
+### Update or roll back
+
+Check the [upgrade notes](migration.md) and take a [cold backup](backup-restore.md).
+Replace `VERSION` with an exact published version. These examples assume a
+single deployment. Add `--instance ID` when selecting one of several.
 
 ```console
 xferry update --to VERSION --dry-run
-xferry update --to VERSION
-xferry rollback
 ```
 
-Managed updates verify signed release metadata and exact-version health. The
-previous verified release remains available for rollback. See the
-[release runbook](release-runbook.md) for release acceptance and recovery details.
+Confirm the preview matches the intended deployment and version before applying.
 
-`xferry uninstall` removes the installation and retains its configuration,
-password, files, notes and certificates. Running setup again can reuse retained
-data. Use `--purge --dry-run` to review owned resources before confirming
-`--purge --yes`. The shared folder and its files remain, including the native
-default `/var/lib/xferry/files`; changed or unowned resources also remain.
-The manifest and registry entry are removed. The service account remains while
-retained folders or files need its identity. Saved-data purge remains available
-after uninstall. Without `--yes`, an interactive terminal asks for confirmation;
-declining cancels the operation. Noninteractive purge requires `--yes`, while
-`--dry-run` does not require confirmation.
-The separate pipx/virtual-environment controller remains; remove a pipx-installed
-CLI with `pipx uninstall xferry` after uninstalling the deployment.
+```console
+xferry update --to VERSION
+xferry status --json
+xferry doctor --deep --json
+```
+
+Native activation restarts the service to verify authenticated, exact-version
+health, even when it was initially stopped. On success it restores the prior
+running or stopped state. Account for that brief startup during maintenance.
+Docker keeps a stopped deployment offline. Verify it after the next start.
+
+If recovery requires a previous runtime, check the retained target first with
+`xferry rollback --instance ID --dry-run --json`. For a versioned target,
+run `xferry rollback --instance ID --to VERSION` with that verified version.
+A custom Docker image can have a null `details.target`. Verify the retained
+digest in `details.image` and run `xferry rollback --instance ID` without
+`--to` in that case. Repeat the health checks. A fresh installation may
+have no rollback target. Rollback cannot restore deleted files, notes or
+credentials.
+
+### Remove a deployment
+
+`xferry uninstall --instance ID` removes the runtime or Compose project and
+keeps the profile, credentials, files, notes and certificates for reuse.
+The retained deployment still has an ID and can be purged separately.
+
+**Purge can destroy private data.** Back up first. Even when ciphertext
+survives in the shared folder, losing the private encrypted upload journals
+can make it unusable. Review `xferry uninstall --instance ID --purge --dry-run`
+before using `--purge --yes`. Interactive purge asks for confirmation unless
+`--yes` is present. Noninteractive and JSON purge require `--yes` to apply.
+
+Successful purge removes the manifest and registry entry. It keeps the
+shared folder, including the native default `/var/lib/xferry/files`. Review
+`details.retained` for cleanup exceptions. A modified unit or Compose file
+can block removal. Changed tracked files can remain, and the native service
+account can remain when retained files need its identity.
+If you installed the controller separately, keep it until you have finished
+managing all deployments. You can then remove it with pipx or its package manager.
 
 ### Reading results from scripts
+
+The following result fields describe the 0.5.2 controller. Check
+`xferry --version` before relying on them. For example, 0.5.0 accepts
+`--dry-run` for uninstall but does not return an itemized removal plan.
 
 Use `xferry uninstall --instance ID --purge --dry-run --json` to review the
 selected deployment. Compare `plan.removes`, `plan.retains` and `plan.uncertain`.
@@ -92,11 +142,13 @@ requiring inspection. Progress messages alone never prove activation.
 
 ## Container lifecycle
 
-For a deployment created by `xferry setup --backend docker`, use the same lifecycle and
-configuration commands. Add `--instance ID` to select it.
-Keep the deployment directory, protected auth file and persistent volumes.
-Configuration edits preserve the pinned image; only an explicit update changes
-it. Rollback uses the retained image/configuration.
+For a deployment created by `xferry setup --backend docker`, use the same
+lifecycle and configuration commands. The bundle directory and its manifest
+must belong to the operator and disallow group and other writes. Avoid symlinks
+in bundle paths. Keep the protected host auth file and persistent volumes.
+Configuration edits preserve the pinned image. Ordinary rollback selects a
+retained image digest. Returning from a preview to the saved stable snapshot
+also restores that snapshot's configuration.
 
 For a reviewed image built outside the public release registry, select its
 immutable digest explicitly with `xferry setup --backend docker --image
@@ -117,11 +169,16 @@ single deployment definition and contains the same project name used by the
 management CLI. Use that file directly so manual commands manage the existing
 containers and volumes.
 
-For direct Compose access, replace
-`/srv/xferry/deployment` below with the bundle location printed by setup:
+For direct Compose access, replace `/srv/xferry/deployment` below with the
+bundle location printed by setup. Start the project with the generated file.
 
 ```console
 docker compose -f /srv/xferry/deployment/compose.yaml up -d
+```
+
+To remove its containers and keep the named volumes, use the same file.
+
+```console
 docker compose -f /srv/xferry/deployment/compose.yaml down
 ```
 
@@ -138,10 +195,11 @@ The Compose files under `examples/docker/` build a source checkout for developme
 
 Use a dedicated shared folder for each persistent instance. Two deployments
 cannot share the same folder, overlapping trees or another path to the same
-directory. A retained installation keeps its folder claim for reinstall. To
-reuse an external folder with another deployment, purge the old installation's
-owned resources first; its external shared files remain. Manual container
-sharing outside this management model is an operator-owned workflow.
+directory. A retained installation keeps its folder claim for reinstall.
+For ordinary files, a successful purge releases that claim and keeps the
+external shared files. For encrypted files, preserve the private journals
+and storage binding with the ciphertext. Rehearse [backup and restore](backup-restore.md)
+before removing anything. A fresh deployment cannot use the ciphertext alone.
 
 `files_dir` is the exact folder exposed through `/uploads/`. Existing files and
 new uploads share that folder. Hidden `.xferry-encrypted/` payloads are managed
@@ -158,7 +216,13 @@ The operator INI does not invent a host `state_dir`. `xferry status --instance I
 inspection displays `Docker volume NAME` and runtime root `/data`. See
 [Settings](settings.md#files-and-private-state) for platform defaults.
 
-At startup xferry removes leftover generated pages only when a private receipt
+On Linux, setup can grant the runtime access to an existing folder through
+POSIX ACLs. It does not recursively change existing files. Check access as the
+native service user or Docker UID 10001 if older files cannot be read. Purge
+restores a recorded ACL only when the directory identity and ACLs still match
+the original grant.
+
+At startup xferry 0.5.2 removes leftover generated pages only when a private receipt
 matches the files directory, filename and file identity. Files from older
 versions, restored copies and replacements can lack a matching receipt. A
 warning gives the count without disclosing names. Review files named
@@ -202,15 +266,21 @@ for units, zero/automatic behavior and dependencies.
 
 ## Health and diagnostics
 
-`xferry status` reports the selected installation. `xferry doctor --deep` adds
-configuration and authenticated health checks. An authenticated `PING /` must
-return HTTP 200 and `"health":"ready"`. Check a small upload/download/delete
+`xferry status` reports observed service state. `xferry doctor --deep` adds
+an authenticated local check for a running deployment. Require
+`state.health` to be `healthy` in the JSON result. `not_checked` can mean
+the server was stopped or network checks were skipped. An authenticated
+`PING /` must return HTTP 200 and `"health":"ready"`. Check the public URL
+from a client as well. Exercise a small upload/download/delete
 cycle after an update or restore. `xferry config show --all` reports resolved
 settings and their sources; it does not print passwords.
 
-`--json` suppresses credentials in both stdout and stderr. Automation reads the
-protected authentication file; a human setup or credential reset without
-`--json` displays the generated password once after successful health verification.
+Use `xferry credentials reset --instance ID` to rotate a managed password.
+A successful reset without `--json` displays the generated password once.
+For a stopped server, verify the new credentials after its next start.
+JSON output omits the password. Automation with appropriate permissions can
+read the protected auth file, normally `/etc/xferry/auth` for native setup
+or `secrets/xferry_auth` in the Docker bundle. Keep its contents out of logs.
 
 ## Public services
 
