@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-12
+
 ### Added
 
 - Read-only browser workflow status with action availability, reason codes
@@ -21,6 +23,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   A temporary cleanup error no longer reports a published upload as failed.
 
 ## [0.5.1] - 2026-11-08
+
+This tag did not reach public distribution. Its changes are included in 0.5.2.
 
 ### Added
 
