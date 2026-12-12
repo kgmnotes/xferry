@@ -118,8 +118,14 @@ publishes updated trust or revocation metadata before release work resumes.
 
 ### Signed release metadata contract
 
-Remote managed releases use platform-specific manifest schema v2 plus detached
-`xferry-release-linux-ARCH.json.sig` envelopes. Installed metadata retains the
+Stable managed releases use platform-specific manifest schema v2. Testing
+releases use schema v3 with `channel = testing`, a build ID bound to the
+workflow run and a separate signing key. Preview setup and updates require
+the matching CLI version, source commit and build ID. The testing image
+catalog binds Docker installs to an immutable digest. Preview verification
+cannot authorize stable publication.
+
+Both channels use detached `xferry-release-linux-ARCH.json.sig` envelopes. Installed metadata retains the
 local names `xferry-release.json` and `xferry-release.json.sig`. Signed bytes are
 exactly the UTF-8 bytes
 emitted by `ReleaseManifest.to_bytes()`: fixed field order, two-space JSON

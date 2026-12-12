@@ -2,15 +2,34 @@
 
 ## Transfer files
 
-Use **Upload** to send files and **Download** to browse, inspect, download or
-delete them. The files folder includes both uploads and files placed there by
-other means. **Clear files folder** deletes all its files and subfolders,
-including manually added files; hidden service files are preserved.
+Use **Upload** to send a small file. In **Download**, find its saved name
+and check its contents. If that name already existed, look for the new path
+in the upload result (`file.path` in the API).
+
+If a connection drops before you receive the result, refresh the listing
+and check for a matching file before sending again. The server may already
+have saved it. A stale listing can show old contents after a failed refresh.
+Wait for a successful refresh before deciding what to retry.
+
+Delete only the items you intend to remove. **Clear files folder** removes
+visible top-level files and entire visible directories, including content
+added outside xferry. Hidden top-level entries are preserved. A clear can
+[partially succeed](api.md#delete). Refresh and inspect what remains before
+retrying. A service rollback cannot restore a deleted file.
+
+### Choose a transfer method
 
 Upload supports Multipart, Raw URL, Raw Header, and No filename profiles,
-with selectable method, path and MIME. No filename sends raw bytes to `/` and
-lets the server generate a name. Each send can create a file and trigger gateway
+with selectable method, path and MIME. No filename sends raw bytes to the
+selected path and lets the server generate a name. Each send can create a file and trigger gateway
 inspection. See the [API](api.md) for exact request shapes.
+
+For resumable client-encrypted uploads, enable [Large files](encrypted-transfers.md)
+on a private server. Keep the original file, password and browser profile.
+After a reload, use the same origin and select the original file again.
+If cancellation is pending, refresh when connectivity returns. A file that
+finished before cancellation remains available. See [browser recovery](encrypted-transfers.md#browser-recovery)
+for incomplete uploads, pending deletions and cached downloads.
 
 ## Exercise HTTP methods
 
@@ -74,11 +93,21 @@ and optional diagnostics. Its bearer token can route a documented carrier or
 an unregistered method such as `SYNCDATA` to an upload. Payload protection is
 explicit: `none`, XOR, or AES-256-GCM. See [Advanced Sessions](api.md#advanced-sessions-upload).
 
-## Exchange an encrypted note
+## Write a session-bound note
 
-**Notepad** encrypts content in the browser and stores ciphertext on the server.
-The server does not retain the client-derived key. Losing the browser session
-key means the old note cannot be recovered from server storage.
+Use **Notepad** for temporary text in the current session. The browser
+encrypts the body. The server can read titles and other [metadata](api.md#note),
+so keep sensitive information out of the title.
+
+Keep an independent copy of anything you need later. Reloading the page or
+losing the session can make a saved note unreadable. A server backup contains
+ciphertext without the key needed to recover it. Another device cannot use
+the note list to recover the body.
+
+Wait for the latest edit to finish saving before switching notes. If you type
+during a save, its acknowledgment covers only the earlier text. After a
+failed save, keep the page open, preserve the text and retry from the editor.
+If a delete fails, refresh the list and check which notes remain selected.
 
 ## Generate a transport artifact
 

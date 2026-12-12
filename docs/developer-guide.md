@@ -30,18 +30,19 @@ that configures, installs and controls it. Both ship in the `xferry` package.
 ### Starting the server
 
 ```text
-xferry / python -m xferry
+xferry run
   -> xferry.management.cli.main
-  -> run command: xferry.cli.run_main
+  -> xferry.cli.run_main
   -> settings.resolve_settings -> ServerSettings.to_server_config
   -> XFerryServer(ServerConfig)
   -> server.start -> ServerLifecycle
 ```
 
-The console entry point is declared in `pyproject.toml`; `xferry/__main__.py`
-uses the same dispatcher. `xferry/management/cli.py` selects commands such as
-`setup`, `config` and `run`. `xferry/cli.py` owns foreground server arguments
-and startup; its `main` function delegates back to the common dispatcher.
+The console entry point in `pyproject.toml` and the equivalent
+`python -m xferry run` in `xferry/__main__.py` use the same dispatcher.
+`xferry/management/cli.py` selects commands such as `setup`, `config` and
+`run`. `xferry/cli.py` owns foreground server arguments and startup. Its
+`main` function delegates back to the common dispatcher.
 
 Setting definitions live in `xferry/settings_schema.py`; resolution lives in
 `xferry/settings.py`. `xferry/server_config.py` defines the immutable runtime
@@ -86,6 +87,7 @@ and update the canonical root `API.md` when the wire contract changes.
 
 ```bash
 python -m pytest -q tests/test_core_method_policy.py tests/test_handler_registry.py tests/test_request_pipeline.py tests/test_server_methods.py
+python -m pytest -q tests/test_state_transitions.py
 ```
 
 ### CLI and settings
@@ -97,6 +99,7 @@ Keep the [settings reference](settings.md) and generated CLI help current.
 
 ```bash
 python -m pytest -q tests/test_cli.py tests/test_management_cli.py tests/test_settings.py tests/test_settings_schema.py tests/test_configuration_workflow.py
+python -m pytest -q tests/test_interactive_wizard.py tests/test_plain_wizard_transitions.py
 ```
 
 ### Ordinary files and quotas
@@ -129,13 +132,20 @@ python tools/browser_smoke.py --mode encrypted-transfer
 
 Edit the relevant workflow in `xferry/data/static/ui/` and its markup in
 `xferry/data/index.html`. Preserve the [frontend public surface](frontend-contract.md#public-surface)
-and shared service boundaries. Run the UI contracts and the affected journey;
-the example below selects file management.
+and shared service boundaries. When changing action guards, check the button,
+registered command and [workflow status](frontend-contract.md#workflow-status-for-automation)
+together. Use status for diagnostics because `getState()` may contain user data.
+
+`tests/ui_transitions.cjs` runs the bundled modules against simulated DOM
+events and delayed transport replies. The pytest wrapper runs each scenario
+in a fresh Node process. To reproduce a single race, run
+`node tests/ui_transitions.cjs clearWhileCreating` from the repository root.
+Run the contract checks and the affected browser journey as well.
 
 ```bash
-python -m pytest -q tests/test_static_ui_assets.py
+python -m pytest -q tests/test_static_ui_assets.py tests/test_ui_transitions.py tests/test_request_batch_stop.py
 python tools/browser_smoke.py --mode ui-contracts
-python tools/browser_smoke.py --mode files
+python tools/browser_smoke.py --mode notepad
 ```
 
 For a dedicated external test deployment protected by Basic Auth, set
@@ -149,19 +159,21 @@ Certificate verification stays enabled. Delete the temporary auth file after use
 XFERRY_BROWSER_AUTH_FILE=/private/path/xferry.auth python tools/browser_smoke.py --target-url https://files.example.com/ --mode first-run
 ```
 
-Use a dedicated deployment: external browser journeys upload, download and delete
-files, and some journeys exercise destructive file-management controls.
+Use a dedicated deployment with disposable data. External browser journeys
+can upload, download and delete files.
 
 ### Installation and updates
 
 Start with `application.py`, then `native_backend.py`, `compose_backend.py`,
-`deployment.py` and `compiler.py` under `xferry/management/`. Runtime installation
+`deployment.py` and `compiler.py` under `xferry/management/`. Both backends use
+`removal.py` to classify resources for uninstall and purge. Runtime installation
 and signature verification live in `setup.py`, `releases.py`, `release_contract.py`
 and `release_trust.py`.
 Check behavior against [managed lifecycle](operations.md#managed-linux-lifecycle).
 
 ```bash
 python -m pytest -q tests/test_management_planning.py tests/test_management_setup.py tests/test_management_service.py tests/test_management_releases.py
+python -m pytest -q tests/test_backend_lifecycle.py tests/test_management_application_cli.py
 ```
 
 The publication pipeline is a separate concern: `tools/candidate_inventory.py`,
@@ -180,9 +192,9 @@ Follow the [release runbook](release-runbook.md) for publication procedures.
 - `make_request` in `tests/conftest.py` supplies a default Host and test admission
   context. Calling a handler with it does not exercise the complete authentication
   and request pipeline; use pipeline or live-server tests for that behavior.
-- Some pytest UI checks invoke Node.js. Browser smoke also requires Chromium and
-  the pinned Playwright CLI; browser CI uses Node 22. This tooling is for tests;
-  the application itself has no frontend build step. Install the CI browser with:
+- Some pytest UI checks invoke Node.js. Browser CI uses Node 22 and the pinned
+  Playwright CLI. The application has no frontend build step. Install Chromium
+  for the default smoke journeys with the following command.
 
   ```bash
   npx --yes --package @playwright/cli@0.1.23 playwright-cli install-browser chromium --with-deps
@@ -190,8 +202,12 @@ Follow the [release runbook](release-runbook.md) for publication procedures.
 
 - `python tools/browser_smoke.py --help` lists current journeys. Without an
   external target, `--mode full` runs all journeys against temporary servers.
+  In `output/playwright/browser-smoke/full/full-result.json`, check `status`,
+  `completedJourneys` and `failures`. Use `--installed-package` to exercise the
+  installed wheel in a local run.
   With `--target-url`, `full` covers only the cross-tool scenario and modifies
-  the target's data; see [browser checks](contributing.md#checks).
+  the target's data. This option cannot be combined with `--installed-package`.
+  See [browser checks](contributing.md#checks).
 - `--browser chromium|firefox|webkit` selects an engine; Chromium remains the
   default. The base browser matrix runs `first-run`, `basic-upload-profiles`,
   `request-matrix`, `files`, `notepad` and `encrypted-compatibility`. The full

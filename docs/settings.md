@@ -1,35 +1,54 @@
 # Settings and files folder
 
-Run `xferry config` for the wizard. It groups settings by topic and offers search
-for less common options. Use `--config FILE` to select a particular foreground,
-native or Docker profile.
+## Choose what to configure
 
-The interactive editor supports arrow-key navigation, searchable settings and
-path completion. Boolean and fixed-choice settings use selectors; each field
-shows its description, constraints and current value. Esc returns without
-discarding other draft changes. Review the pending changes before saving; no
-settings are written until you confirm. Use `xferry --plain config` for numbered
-text menus. See [Interactive terminal](quick-start.md#interactive-terminal) for
-keyboard controls and terminal compatibility.
+Run the commands as the user who owns the profile or created the deployment.
+Choose one target explicitly, especially in scripts.
+
+| Target | Open the wizard | Apply changes |
+| --- | --- | --- |
+| Foreground profile | `xferry config --config ~/xferry.ini` | Start or restart with `xferry run --config ~/xferry.ini`. |
+| Native service or Docker deployment | `xferry config --instance ID` | Use the ID printed by setup. xferry applies changes to a running instance and leaves a stopped instance stopped. |
+
+`--config FILE` always selects a foreground profile, even if the path points
+inside a deployment. Use `--instance ID` for installed servers so xferry can
+validate the manifest and update backend resources. See [Operations](operations.md#configure-a-deployment)
+for an example.
+
+### Check a foreground profile
+
+For a ready-to-use example with a separate port and files folder, see the
+[local preview profile](testing-channel.md#try-a-preview-locally). The stable
+CLI uses the same INI format. Replace `xferry-preview` with `xferry`.
+
+`xferry config explain files_dir` works before you create a profile.
+For the example below, use the wizard to save `~/xferry.ini` first.
+Inspect the effective values, preview the change and review it before applying.
 
 ```console
-xferry config show --all
-xferry config explain files_dir
-xferry config explain body_memory_budget_mb
-xferry config set max_size_mb=200 --dry-run
-xferry config set max_size_mb=200
-xferry config check
+xferry config show --all --config ~/xferry.ini
+xferry config explain files_dir --config ~/xferry.ini
+xferry config set max_size_mb=200 --config ~/xferry.ini --dry-run
 ```
 
-`explain` works without an existing configuration. `set` validates the whole
-configuration and automatically applies changes to a running installed server;
-failed health checks restore the previous configuration. A stopped instance
-stays stopped. Restart a foreground process yourself to load saved changes.
+If the preview matches your intent, save and validate the file.
+
+```console
+xferry config set max_size_mb=200 --config ~/xferry.ini
+xferry config check --config ~/xferry.ini
+```
+
+The interactive editor in 0.5.2 groups settings by topic and supports search
+and path completion. Esc returns without discarding other draft changes.
+Review the pending changes before saving. Use `xferry --plain config` for
+numbered menus. See [Interactive terminal](quick-start.md#interactive-terminal)
+for keyboard controls and terminal compatibility.
 
 ## Files and private state
 
 `files_dir` is the exact directory for existing downloadable files and new
-uploads. `/srv/share` saves `example.txt` as `/srv/share/example.txt`. Upload,
+uploads. With `/srv/share`, a new `example.txt` lands at `/srv/share/example.txt`.
+If that name is taken, use the saved path returned in `file.path`. Upload,
 download and deletion use this same folder, including manually placed files.
 The HTTP prefix stays `/uploads/`, regardless of the folder's name.
 
@@ -38,7 +57,8 @@ xferry run --files-dir /srv/share
 xferry run --files-dir .
 ```
 
-The second command explicitly selects the current directory. Defaults are
+The second command explicitly shares the current directory. Use it only if
+all its files may be downloaded, changed or removed. Defaults are
 stable and independent of the launch directory:
 
 | Installation | Default files folder |
@@ -57,14 +77,14 @@ paths and limits. Preserve this state with its file payloads when backing up or
 migrating encrypted transfers. Hidden encrypted payloads inside the files folder
 are handled by their own API and excluded from ordinary file actions.
 
-Old installations keep their existing storage through a
-[one-time migration](migration.md); no file move is implied by changing the CLI.
+Before replacing an older installation, check the [upgrade path](migration.md).
+Upgrading the CLI alone leaves the stored files in place.
 
 ## Choose a mode
 
-- `access=private`: loopback access by default. HTTPS and authentication can be added.
-- `access=public`: strict external-service requirements, including HTTPS, file-backed authentication and bounded resources.
-- `access=lab`: explicit test mode for intentional HTTP experiments; review the listener before using it.
+- `access=private` defaults to loopback. Foreground authentication is optional. Native and Docker setup generate credentials.
+- `access=public` requires HTTPS, file-backed authentication and bounded resources.
+- `access=lab` allows intentional HTTP experiments. Review the listener before using it.
 
 `https_mode` selects `off`, `auto`, `domain`, `files`, or `self-signed`.
 `log_level` selects `warning`, `info`, or `debug`; `log_format` selects `text` or
@@ -81,9 +101,10 @@ your interactive shell's environment; external service/container overrides must
 be managed by their owner.
 
 All runtime changes take effect in a new process. The wizard and `config set`
-handle installed-server restarts and health checks automatically. `--dry-run`
-previews changes. Setup owns instance paths, secrets and container mounts;
-changing an application setting does not update the CLI package or image.
+handle installed-server restarts and health checks automatically. Preview
+scripted changes with `xferry config set KEY=VALUE --dry-run`. Setup owns
+instance paths, secrets and container mounts. Changing an application
+setting does not update the CLI package or image.
 
 ## Complete reference
 

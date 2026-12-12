@@ -1,32 +1,35 @@
-# Testing on your VPS before a stable release
+# Test a preview build
 
-The protected `testing` branch publishes opt-in builds for manual VPS checks.
-`main` and the normal PyPI package remain the stable channel. A successful
-preview build does not authorize a production release or deploy to any server.
+Use the protected `testing` branch's published previews to try upcoming changes.
+For a local trial, [install the preview CLI](#install-and-update) and
+[run it on your computer](#try-a-preview-locally). No VPS or public listener
+is required. For the normal stable CLI use [PyPI](quick-start.md#install-the-cli).
+
+A commit on `main` can precede publication. A successful preview build neither
+deploys to a host nor authorizes production signing.
 
 ## Development and publication
 
 Create feature branches from `testing` and open PRs into `testing`. The required
-`CI gate` combines the relevant checks for the exact commit. Documentation-only
-changes run documentation checks; runtime, dependency, workflow, build-tool and
-unknown paths run the full checks. A documentation-only push does not publish
-another package. Manual Testing Builds dispatch on `testing` can rebuild a
-commit with a new identity.
+`CI gate` combines the relevant checks for the exact commit. Changes confined
+to recognized documentation paths such as Markdown under `docs/` run the
+documentation checks and skip package publication. Other paths, including
+INI examples, run full checks and can trigger a preview on `testing`.
+Manual Testing Builds dispatch on `testing` can rebuild a commit with a new
+identity.
 
-`packaging/channels.toml` selects the next stable target, initially `0.5.1`.
-CI creates a temporary source tree and stamps a unique PEP 440 version such as
-`0.5.1.devN`, source SHA and `run.attempt` build ID. It does not commit generated
-preview version changes back to the branch.
+The `[testing].target_version` value in `packaging/channels.toml` at the
+selected source commit determines the target. CI stamps a temporary source
+tree with a unique PEP 440 version of the form `X.Y.Z.devN`, the source SHA
+and a `run.attempt` build ID. The branch keeps its original version markers.
 
-Every preview contains the same identity in:
+The wheel and sdist on TestPyPI, the signed Linux x86_64 and aarch64
+executables in the `testing-vVERSION` GitHub prerelease and the multiarch
+image in `ghcr.io/kgmnotes/xferry-testing` share this identity.
 
-- the wheel and sdist on **TestPyPI**;
-- signed native executables for Linux x86_64 and aarch64 in the public
-  `testing-vVERSION` GitHub prerelease;
-- the multiarch image in **ghcr.io/kgmnotes/xferry-testing**, addressed by digest.
-
-Testing manifests use a separate signing key. A signed `testing-images.json`
-selects the Docker digest. Setup and update require the CLI and runtime to have
+Testing manifests use a separate signing key. The signed manifest authenticates
+the SHA-256 of `testing-images.json`, which selects the Docker digest.
+Setup and update require the CLI and runtime to have
 exactly the same version, source SHA and build ID. Install the wheel belonging
 to the selected build first. Missing artifacts or an identity/signature mismatch
 stop the operation; they never select a stable artifact as a fallback.
@@ -46,8 +49,8 @@ dependencies use the normal PyPI index. A venv user can use `commands.pip`
 instead; replace `xferry-preview` with `xferry` in the lifecycle commands when
 using that venv. Do not combine TestPyPI and PyPI with `--extra-index-url`.
 
-On a clean Debian/Ubuntu VPS, install prerequisites before the report's pipx
-command:
+If you need pipx, follow the [platform instructions](quick-start.md#install-the-cli).
+On a fresh Debian or Ubuntu host, install it before running `commands.pipx`.
 
 ```bash
 sudo apt update
@@ -55,58 +58,121 @@ sudo apt install --no-install-recommends pipx
 pipx ensurepath
 ```
 
-Start a new shell if pipx is not yet on PATH. Choose one backend and use the
-report's `commands.native` or `commands.docker`. The setup wizard asks for the
-remaining settings. The native service uses the signed standalone executable;
-Docker uses the signed catalog's immutable digest. Neither needs a Git checkout.
+Start a new terminal if needed, run the exact `commands.pipx` from the report
+and check `xferry-preview --version` against its `version` field. The command
+uses `--force` to replace a previously installed preview.
 
-For an existing deployment, install the new preview wheel and run the report's
-`commands.update`, adding `--instance ID` if needed. The first stable-to-testing
-switch must explicitly specify `--channel testing`. Later updates retain the
-recorded channel if the flag is omitted. Check identity and health:
+### Try a preview locally
 
-```bash
-xferry-preview status --json
-xferry-preview doctor --deep --json
+On a clean test account or disposable VM, start the foreground server with
+`xferry-preview run --open`. The `-preview` suffix separates the executable.
+It does not isolate your profile, files, browser storage or private state.
+
+If you already use xferry on this computer, save the
+[local preview profile](examples/local-preview.ini) as `local-preview.ini`
+outside any shared folder. It selects loopback port 18080 and
+`~/xferry-preview-files`. Choose a different unused port or empty directory
+if either is in use. Check for `XFERRY_*` environment overrides and keep
+the profile at the same absolute path between runs.
+
+From the directory containing the profile, validate it and check the
+effective `host`, `port`, `files_dir` and `state_dir` before starting.
+
+```console
+xferry-preview config check --config local-preview.ini
+xferry-preview config show --all --config local-preview.ini
 ```
 
-The report's installation commands use `/srv/share` as the files directory;
-select the directory you actually intend to share. Keep the preview controller
-installed separately from an existing stable controller.
+If the paths are separate from your normal data, start the preview.
+
+```console
+xferry-preview run --config local-preview.ini --open
+```
+
+[Check readiness and send a file](quick-start.md#send-a-first-file).
+Use <http://127.0.0.1:18080> in place of port 8080 for the sample profile.
+Compare the version in `PING.server` with the preview version, then stop
+with `Ctrl+C`. This check covers the foreground server only.
+
+### Install a service or container
+
+The report's `commands.native` and `commands.docker` both request **public**
+access and share `/srv/share`. Check [public HTTPS requirements](public-direct.md)
+first. For a private trial on an isolated host, choose one of the examples
+below and replace `VERSION` with the exact preview version. Use a fresh,
+dedicated folder. The native service requires a [supported host](managed-hosts.md).
+
+```console
+xferry-preview setup --channel testing --to VERSION --backend native --access private --files-dir /srv/share
+```
+
+For Docker, use a folder your user can manage.
+
+```console
+xferry-preview setup --channel testing --to VERSION --backend docker --access private --files-dir ~/xferry-share
+```
+
+Save the URL, credentials and deployment ID. The native service uses a signed
+standalone executable and Docker uses the verified image digest. Neither
+requires a checkout.
+
+### Update an existing deployment
+
+Take a [cold backup](backup-restore.md) before changing channels. Install
+the matching preview wheel. Preview the report's `commands.update` with
+`--instance ID --dry-run`, then remove `--dry-run` to apply the change.
+The first stable-to-testing switch requires `--channel testing`. Later updates
+retain the recorded channel by default. Replace `ID` with the deployment ID
+and check identity and health.
+
+```console
+xferry-preview status --instance ID --json
+xferry-preview doctor --instance ID --deep --json
+```
 
 ## Rollback and manual checks
 
-Before switching an existing stable deployment to testing, take a normal
-[backup](backup-restore.md). XFerry separately retains the last stable runtime
+When switching from stable to testing, xferry retains the last stable runtime
 and its compatible profile, compiled configuration and service definition.
 Further preview updates do not rotate this stable snapshot out of history.
-Current credentials and user data remain current during rollback.
+Rollback keeps the active credentials and user data.
 
-```bash
-xferry-preview rollback --channel stable --dry-run
-xferry-preview rollback --channel stable
-xferry-preview doctor --deep --json
+Review `xferry-preview rollback --channel stable --instance ID --dry-run`.
+If the expected stable snapshot is available, restore it and check readiness.
+
+```console
+xferry-preview rollback --channel stable --instance ID
+xferry-preview doctor --instance ID --deep --json
 ```
 
-Add `--instance ID` when selecting a Docker bundle or one of several instances.
-A fresh preview installation has no previous stable snapshot. Use a disposable
-deployment for clean-install checks and a separate existing stable deployment
-for update/rollback checks. Remove the disposable deployment after testing.
+A fresh preview installation has no previous stable snapshot.
 Rollback between previews requires installing the target preview's CLI wheel
 and selecting that exact retained version with `--to VERSION`.
 
-On your VPS, check clean installation, the interactive setup/configurator,
-authenticated health, upload/download, restart and data persistence, then the
-stable-to-preview update and stable rollback. Repeat the relevant checks for
-the backend and architecture you use. CI uses container and disposable runner
-fixtures; access to your servers remains manual.
+For manual private-service checks, an isolated Ubuntu VM running systemd
+can exercise the native lifecycle. Use a clean machine for setup and a
+separate stable deployment for update and rollback.
+
+1. Check the interactive installer and settings. Verify authenticated
+   readiness and the exact expected server version.
+2. Upload a test file, download it, restart the deployment and verify the
+   bytes again. Keep the original outside the shared folder.
+3. On the stable deployment, check the same file and configuration before
+   updating, after the preview update and after stable rollback.
+4. Record the backend, OS, architecture, versions and outcomes without
+   credentials. Private loopback checks do not exercise external DNS,
+   certificate issuance, renewal or public ingress.
+
+Repeat relevant checks for each intended backend and architecture. Record
+the environment used and any untested public paths for the release owner.
 
 ## Accept and prepare stable
 
 After the owner explicitly accepts the exact tested build, record its version,
 source SHA and build ID with **Testing Acceptance**. The workflow is dispatched
-from protected `main` once the workflow has reached that branch; set
-`confirm_vps_checks` only after the manual checks above. It attaches an immutable
+from protected `main`. Set `confirm_vps_checks` only when the owner has
+accepted the environment and the completed manual checks for that build.
+The workflow attaches an immutable
 `testing-acceptance.json` receipt. Neither this workflow nor a `testing` push
 creates a production tag.
 
@@ -123,9 +189,9 @@ build_id = "THE_ACCEPTED_RUN.ATTEMPT"
 ```
 
 The production preflight verifies the accepted preview's signatures, receipt
-and restricted source diff. Functional changes require another preview and VPS
-acceptance. The final stable package is rebuilt and tested with its final
-version; its bytes differ from the `.dev` package. Continue with the
+and restricted source diff. Functional changes require another preview and
+manual acceptance. The final stable package is rebuilt and tested with its
+final version. Its bytes differ from the `.dev` package. Continue with the
 [production release runbook](release-runbook.md), including the existing single
 production signing approval.
 

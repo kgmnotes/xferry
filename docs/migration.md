@@ -1,24 +1,55 @@
 # Upgrade notes
 
-This architecture deliberately replaces the previous CLI, configuration and
-deployment formats. It accepts operator INI files with `[server] config_version =
-1` and deployment manifests with schema 2. Unsupported state is rejected without
-changing it. There is no automatic conversion, legacy unit activation or
-cross-schema rollback in the new controller.
+## Choose the upgrade path
 
-The managed deployment compatibility line starts at 0.5.0. Public release
-acceptance selects and validates only predecessors at or above that minimum;
-0.4.x is not an update/rollback baseline for a 0.5.x deployment. Version 0.5.0 has
-no eligible public predecessor, so its two-public-version gate remains blocked.
-Public Pages deployment requires a later distinct compatible release to complete
-the full acceptance matrix.
+The current controller accepts `config_version = 1` in the INI file's
+`[server]` section and schema 2 deployment manifests. The manifest records
+the backend and installation ID. An INI file alone cannot identify a
+persistent deployment. Unsupported formats require a separate migration.
 
-For an existing installation:
+| Existing installation | Recommended action |
+| --- | --- |
+| Native or Docker with a valid schema 2 manifest | Keep the installation and update it in place. |
+| Retained installation after ordinary uninstall | [Resume the original deployment](operations.md#managed-linux-lifecycle) before changing releases. |
+| Pre-0.5.0 managed installation or incompatible schema | Follow the fresh setup procedure below using a separate backup. |
+| Foreground server with a current profile | Keep the profile and its data paths. Upgrade the CLI separately and restart the process. |
 
-1. Keep the matching old controller and runtime available for rollback. Back up
-   the old configuration, protected authentication file, shared folder, notes,
-   encrypted sidecars and certificate state together.
-2. Stop the old service with its original controller. Keep its data intact.
+The first compatible managed release is 0.5.0. The 0.5.1 tag did not reach
+public distribution. Skip it when choosing an update or rollback target.
+Use only an exact version published for your channel and platform. A version
+in source or CLI help does not establish availability.
+
+## Update a compatible deployment
+
+1. Record the controller version with `xferry --version` and the deployment
+   identity with `xferry status --instance ID --json`. Take a
+   [cold backup](backup-restore.md). For a running deployment, establish
+   a healthy baseline with `xferry doctor --instance ID --deep --json`.
+2. Install the intended controller separately. For a pipx-managed stable CLI,
+   `pipx upgrade xferry` updates the CLI without switching the installed
+   service or container. Check its version again.
+3. Run `xferry update --instance ID --to VERSION --dry-run` with the deployment
+   ID and published target. On native Linux this verifies signed metadata.
+   A Docker dry run on the stable channel checks the image reference. Applying
+   the update pulls the image and pins its digest.
+4. During the maintenance window, repeat the update without `--dry-run`.
+   Check the new status, authenticated health and a file round trip. For a
+   deliberately stopped deployment, verify health at its next planned start.
+   See [update and rollback](operations.md#update-or-roll-back) for activation
+   behavior and recovery.
+
+These instructions assume a stable installation. For an opt-in preview, use
+the [testing channel procedure](testing-channel.md) and a matching controller.
+Updates follow the recorded channel unless explicitly changed. A fresh testing
+installation has no saved stable snapshot.
+
+## Replace an incompatible installation
+
+1. Keep the matching old controller and runtime available for recovery. Record
+   the active version, paths, owners, permissions and mounts.
+2. Stop the old service with its original controller and stop external writers.
+   Back up and verify the old configuration, protected authentication file,
+   shared folder, notes, encrypted sidecars and certificate state together.
 3. Before a fresh native setup, use the old controller's removal procedure to
    remove its managed runtime, configuration and private state **after backing
    them up**. Keep the backup outside `/etc/xferry`, `/opt/xferry` and
@@ -32,11 +63,13 @@ For an existing installation:
    explicit shared folder and review the plan.
 5. Re-enter the needed settings using the current reference. Verify TLS, Basic
    Auth and a complete upload/download/delete cycle before switching clients.
-6. To recover the old deployment, stop the new one and restore its matching old
-   controller, runtime and backed-up state. The new controller does not manage
-   that old installation.
+6. To recover the old deployment, stop the new one and restore the original
+   controller, matching runtime and cold backup together. Keep the new
+   installation offline until the old deployment is isolated.
 
-For a foreground profile, create a new file with
+## Foreground and legacy commands
+
+For a legacy foreground profile, create a new file with
 `xferry config --config /path/to/new-xferry.ini`, then use
 `xferry run --config /path/to/new-xferry.ini`. Do not copy old INI keys wholesale.
 Encrypted private storage may have its own compatibility requirements; consult

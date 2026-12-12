@@ -63,25 +63,26 @@ Create a short-lived feature branch from `testing` and open its PR into
 `fix(upload): reject an invalid filename` or `docs(api): clarify session ownership`.
 Use automated agent review and resolve its findings before merging. During
 active development, human PR approval is not required. The protected `testing`
-branch requires the aggregate `CI gate`: documentation-only changes run the
-documentation checks, while code, dependencies, workflows and tools run the full
-checks. See [the testing channel guide](testing-channel.md) for preview
-installation, manual VPS checks and rollback.
+branch requires the aggregate `CI gate`. See the
+[testing channel guide](testing-channel.md) for preview installation,
+manual host checks and rollback.
 
-After the owner accepts an exact preview on their VPS, prepare its final version
-and changelog for protected `main`. Existing main status checks remain required
-until the aggregate gate is present there. Functional changes after acceptance
-need a new preview. Development review does not authorize production publication;
-the separate `production-release` signer approval still authorizes the exact
-prepared version, source and artifacts. See the
+After the owner accepts an exact preview and its test environment, prepare
+the final version and changelog for protected `main`. Its individual status
+checks remain required. Functional changes after acceptance need a new preview.
+The independent `production-release` signer approval authorizes publication
+of the prepared version, source and artifacts. See the
 [release runbook](https://github.com/kgmnotes/xferry/blob/main/docs/release-runbook.md).
 
 ## Checks
 
-Run the checks relevant to your change. For documentation-only edits, run the
-documentation generators/guards and strict MkDocs build; runtime tests are not
-required. CI makes the same conservative path classification. The complete local
-set for code changes is:
+For prose changes, check generated references, documentation mirrors and
+the strict MkDocs build. CI uses the allowlist in `tools/testing_build.py`.
+Unrecognized paths, including runnable examples and INI files under `docs/`,
+trigger the full suite. Test any sample with an isolated account and check
+the effective paths before starting a server.
+
+For code changes, run the full local checks.
 
 ```bash
 python -m pip check

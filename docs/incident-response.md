@@ -13,25 +13,67 @@ signing material out of `production-release`.
 2. Preserve workflow logs, candidate artifacts, release inventories, PyPI file
    metadata, GHCR digests, GitHub Release assets, Pages deployment records, and
    operator reports.
-3. Identify the affected version, source commit, workflow run, channels, and
-   signing key ID.
+3. Identify the exact version, channel, source commit, workflow run and
+   attempt, and signing key ID. Record which publishers actually finished.
+   Check each public channel separately against the candidate inventory.
+   A Git tag, a failed final gate or a successful preview cannot establish
+   which stable assets are public.
 4. Decide whether the incident is channel-specific, multi-channel, or
    signing-key related.
-5. Publish an operator notice with the exact affected version or digest and the
-   safe rollback target.
+5. Publish an operator notice with the exact affected version or digest.
+   Supply a verified rollback target if one exists. Otherwise explain why
+   rollback is blocked and how to protect the affected data.
 
 ## Partial Release Recovery Matrix
 
 | State | Stop next | Recovery action | Operator message |
 | --- | --- | --- | --- |
 | Candidate verified, nothing public | Reject the `production-release` signer approval, or cancel the run if already approved | Fix the candidate or workflow, then start a new release from a new reviewed commit | No public action required |
-| Signed assets exist, no channel public | Cancel the run before automatic publishers continue | Revoke the draft signing attempt if needed, keep artifacts as internal evidence, and rerun only after review | No public action required |
+| Signed assets exist, no channel public | Cancel the run before automatic publishers continue | Preserve signed artifacts and approval records. Review the cause and authorize any new candidate separately. | No public action required |
 | PyPI public, GHCR and Release still private | Cancel remaining GHCR and Release jobs | Yank the PyPI files if the package is unsafe; otherwise leave them and finish only after go/no-go review | Portable users pin the previous exact version until notice clears |
 | GHCR public, PyPI or Release incomplete | Cancel remaining publication jobs | Mark the affected digest withdrawn in release notes and operator notices; do not delete digest evidence | Container operators pin the previous recorded digest |
-| Draft GitHub Release exists, not public | Cancel its activation job and keep it draft | Edit the draft notes to mark it withdrawn or delete only an unpublished draft when evidence is already preserved elsewhere | No public action required |
-| Public GitHub Release exists | Stop Pages deployment | Edit the Release notes and title to state withdrawn, keep assets for evidence unless legal or platform policy requires removal | Managed operators roll back to the previous trusted version |
+| Draft GitHub Release exists, not public | Cancel its activation job and keep it draft | Preserve the draft. Check PyPI and GHCR independently and also follow their rows if already public. | Identify affected public channels, if any |
+| Public GitHub Release exists | Stop Pages deployment | Preserve assets and investigate the failed check. Mark an unsafe release withdrawn in its title and notes. | Communicate the verified recovery target or explain why rollback is blocked |
 | Pages deployed with bad instructions | Stop further Pages deployments | Publish a corrected page that points to withdrawn status and safe rollback | Operators follow the corrected rollback notice |
 | Signing key suspected compromised | Stop every publisher and signer | Disable secret use, mark the public key `REVOKED`, create a new reviewed key, and ship a new trust root before releasing again | Managed operators reject affected signed metadata; roll back only while current state and the target remain trusted, otherwise halt for reviewed trust-root recovery |
+
+### When the public lifecycle gate fails
+
+If publication succeeded but `post-managed` or `final-gate` failed, keep
+Pages on hold. Preserve the exact run and attempt, failed host pairs, signed
+release identities and sanitized receipts. Separate a failed install, update,
+health check or rollback from missing verification evidence. Do not rerun
+publishers or replace public assets to address a missing receipt.
+
+The first compatible release, 0.5.0, had no earlier schema 2 release against
+which to test public upgrade and rollback. A `public_baseline_required`
+result records that limitation. It cannot justify a rollback to 0.4.x.
+An unpublished tag or a testing build cannot substitute for a second public
+version. Follow the [release runbook](release-runbook.md#first-public-release-bootstrap)
+for this case.
+
+### Recover a deployment after an interrupted change
+
+Pause automated retries. Save the command's exit status and redacted JSON
+before running more commands. For the 0.5.2 controller, exit `130` with
+`details.code` equal to `operation_interrupted` means a change may already
+have taken effect. Follow `details.next_actions` for the affected installation.
+Use its ID in the checks below.
+
+```console
+xferry status --instance ID --json
+xferry doctor --instance ID --skip-network --json
+xferry logs --instance ID --lines 100
+```
+
+Compare the recorded version and channel with the intended target. If the
+server is running, require `healthy` from `xferry doctor --instance ID --deep --json`.
+Treat an unknown active version or `details.rollback` of `incomplete` as
+unresolved. Keep traffic isolated while investigating. When both releases
+remain trusted, [preview the rollback](operations.md#update-or-roll-back)
+before applying it. Preserve a [cold backup](backup-restore.md) before any
+data recovery. Keep raw logs, auth files, private keys and user data out of
+public reports.
 
 ## Non-Destructive Tabletop
 

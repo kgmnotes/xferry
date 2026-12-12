@@ -34,10 +34,13 @@ in the [developer guide](developer-guide.md#testing-and-documentation-convention
 
 ## Public surface
 
-`XferryApp.describe()` lists registered services, workflow commands, events,
-and semantic DOM keys. The supported namespace methods are `service`,
-`invoke`, `getState`, `getWorkflowStatus`, `on`, `emit`, `element`, `describe`, and
-`unexpectedGlobals`.
+`XferryApp.describe()` lists registered services, workflow commands, events
+and semantic DOM keys. Modules use `registerService` and `registerWorkflow`
+at startup. Callers use `service`, `hasWorkflow`, `invoke`, `getState`,
+`getWorkflowStatus`, `on`, `emit`, `element`, `describe` and `unexpectedGlobals`.
+`app.ready` signals registration and initialization. Server discovery can
+still be `pending`. Read `XferryApp.service("core").getState().serverDiscoveryStatus`
+after `server.methods.changed` to distinguish `ready` from `unavailable`.
 
 Workflow groups are `upload`, `requests`, `encrypted-transfer`, `files`,
 `advanced`, `smuggle`, and `notepad`.
@@ -46,8 +49,18 @@ test-only adapter controls allow deterministic browser regression tests without
 adding writable globals. Encrypted transfers use their own bounded, cancellable
 retry transport to report byte progress and recover from interrupted requests.
 
-Use `upload.compile-request` to prepare a request and `upload.send` to send
-the pending queue. Only invoke mutating commands when authorized.
+Pass the workflow and command as separate arguments. This browser-console
+example compiles a local request without adding a file to the queue or sending it.
+
+```js
+const sample = new File(["example"], "sample.txt", { type: "text/plain" });
+const { method, bodyKind } = window.XferryApp.invoke(
+    "upload", "compile-request", { method: "POST", profile: "multipart" }, sample
+);
+```
+
+`XferryApp.invoke("upload", "send")` sends the pending queue. Only invoke
+mutating commands when authorized.
 
 The Advanced workflow uses the public session endpoints and the
 `X-XFerry-Advanced-Session` header. The token remains in closure memory and
@@ -77,20 +90,26 @@ capability discovery and server admission still apply. A command missing from
 `actions` has no advertised availability. Discover it through `describe()`.
 A workflow without a status provider returns three empty sections.
 
-| Workflow | Phase keys | Actions with availability |
-| --- | --- | --- |
-| `upload` | batch, result | send |
-| `files` | browse, details, mutation | browse |
-| `requests` | request, execution, matrix, preview, response | send, run-all, stop |
-| `advanced` | dispatch, session, preview | send |
-| `notepad` | session, connection, list, editor, save, mutation | save, refresh, delete-note, delete-selected, clear-notes |
-| `smuggle` | capability | show-dialog |
-| `encrypted-transfer` | capability, transfer, lists, deletion | start, enqueue, queue-remove, pause, resume, cancel, cancel-remote, refresh, unlock, download-client, download-server, clear-download-cache, show-cached-download |
+| Workflow | Phase keys | Count keys | Actions with availability |
+| --- | --- | --- | --- |
+| `upload` | batch, result | files, pending, failed | send |
+| `files` | browse, details, mutation | generation, items, selected | browse |
+| `requests` | request, execution, matrix, preview, response | completed, total, results, downloads | send, run-all, stop |
+| `advanced` | dispatch, session, preview | None | send |
+| `notepad` | session, connection, list, editor, save, mutation | notes, selected, pending | save, refresh, delete-note, delete-selected, clear-notes |
+| `smuggle` | capability | None | show-dialog |
+| `encrypted-transfer` | capability, transfer, lists, deletion | queued, unlocked, cached, pendingDeletes, partials, files | start, enqueue, queue-remove, pause, resume, cancel, cancel-remote, refresh, unlock, download-client, download-server, clear-download-cache, show-cached-download |
 
-Use `counts.pendingDeletes` with the encrypted deletion phase to distinguish
-deferred cleanup from a current transfer. A stale Files listing still shows the
-last successful items. For the browser and backend transitions behind these
-observations, see [state machines and recovery](state-machines.md).
+- In Files, `phases.browse === "complete"` with `counts.items === 0` means no
+  children were returned. This also happens when inspecting an individual file.
+  A `stale` listing shows the last successful items.
+- In Notepad, `counts.pending` counts outstanding WebSocket operations. Check
+  `phases.save` and `phases.editor` for a write in progress or unsaved edits,
+  including during HTTP fallback.
+- In Large files, `phases.deletion` can be `deleting` or `pending` while another
+  transfer is active. Read `counts.pendingDeletes` alongside `phases.transfer`.
+
+See [state machines and recovery](state-machines.md) for the underlying transitions.
 
 ## Requests batch execution
 
@@ -130,10 +149,11 @@ Playwright CLI on Ubuntu 24.04. A passing WebKit check is not a claim that every
 Safari or iOS version has been tested. The existing full Chromium, installed-wheel
 and Docker acceptance checks remain separate gates.
 
-Large files requires IndexedDB, Web Locks, OPFS, File System Access and Web Crypto.
-The current browser capability gate applies to its upload as well as download
-workflow. Unsupported browsers show an English/Russian compatibility explanation
-and cannot start an encrypted upload. The `encrypted-compatibility` journey
+The Large files UI requires IndexedDB, Web Locks, OPFS, File System Access and
+Web Crypto. Its `phases.capability` reports the server advertisement. The upload
+button also checks browser APIs and the selected files against capacity. When
+APIs are missing the UI disables the button and explains compatibility in
+English or Russian. The `encrypted-compatibility` journey
 observes the actual browser APIs without a file-picker replacement. The positive
 Chromium encrypted-transfer journey separately exercises its file-writing flow
 with a controlled picker adapter.
@@ -226,7 +246,8 @@ The closed event set is `locale.changed`, `server.methods.changed`,
 `workspace.changed`, and `app.ready`. Unknown events, duplicate registrations,
 and unknown commands fail explicitly.
 
-Cross-module code resolves elements through semantic keys in `XferryApp.dom`.
+Cross-module code resolves elements with `XferryApp.element("panel.notepad")`
+and other semantic keys listed in `XferryApp.describe().dom`.
 Workflow-local selectors may stay private. A new cross-workflow selector needs
 a semantic key and a static contract test.
 

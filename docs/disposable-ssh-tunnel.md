@@ -12,18 +12,28 @@ content.
 
 ## Prepare the local process
 
-Run from the checkout after installing xferry:
+Use a fresh local account or a disposable VM with [xferry installed](quick-start.md#install-the-cli).
+Check that port 8080 is free and no existing `XFERRY_*` settings override
+the test profile. The following commands use Bash, Python 3 and a new
+private directory. Stop if any preparation step fails.
 
 ```bash
-XFERRY_TUNNEL_DIR=/tmp/xferry-tunnel-demo
-test ! -e "$XFERRY_TUNNEL_DIR"
-install -d -m 0700 "$XFERRY_TUNNEL_DIR" "$XFERRY_TUNNEL_DIR/data"
+umask 077
+XFERRY_TUNNEL_DIR=$(mktemp -d /tmp/xferry-tunnel.XXXXXXXX) &&
+  mkdir "$XFERRY_TUNNEL_DIR/data" &&
+  printf '[server]\nconfig_version = 1\naccess = private\n' > "$XFERRY_TUNNEL_DIR/xferry.ini" &&
+  python3 -c 'import secrets; print("xferry:" + secrets.token_urlsafe(24))' \
+    > "$XFERRY_TUNNEL_DIR/auth" &&
+  printf 'Test directory: %s\n' "$XFERRY_TUNNEL_DIR"
+```
 
-umask 0077
-python -c 'import secrets; print("xferry:" + secrets.token_urlsafe(24))' \
-  > "$XFERRY_TUNNEL_DIR/auth"
+Keep the printed path for the second terminal. The credentials are in
+`auth` outside the shared `data` folder. Inspect them only in a private
+terminal. Use the same profile for every launch in this test.
 
+```bash
 xferry run \
+  --config "${XFERRY_TUNNEL_DIR:?}/xferry.ini" \
   --host 127.0.0.1 \
   --port 8080 \
   --files-dir "$XFERRY_TUNNEL_DIR/data" \
@@ -43,45 +53,51 @@ Leave the terminal open.
 
 ## Start the tunnel
 
-In a second terminal, use a provider approved for the engagement. This example
-uses Optimistix Tunnel:
+In a second terminal, set `XFERRY_TUNNEL_DIR` to the exact path printed
+during preparation. Use a provider approved for the engagement. This example
+uses Optimistix Tunnel.
 
 ```bash
-XFERRY_TUNNEL_DIR=/tmp/xferry-tunnel-demo
-
 ssh -F /dev/null -tt -p 1122 \
   -R 80:127.0.0.1:8080 \
   -o ExitOnForwardFailure=yes \
   -o ConnectTimeout=10 \
   -o ServerAliveInterval=15 \
   -o ServerAliveCountMax=3 \
-  -o UserKnownHostsFile="$XFERRY_TUNNEL_DIR/known_hosts" \
+  -o UserKnownHostsFile="${XFERRY_TUNNEL_DIR:?}/known_hosts" \
   -o GlobalKnownHostsFile=/dev/null \
   -o StrictHostKeyChecking=accept-new \
   user@ssh.optimistixtunnel.com
 ```
 
-Record the returned HTTPS URL. Browser mutations require that exact origin.
-Stop only xferry, then restart it with the original arguments plus:
+Check the assigned HTTPS URL against the provider's expected domain. Stop
+only xferry and append the following options to the original launch command.
+Replace the example hostname in both places with your assigned hostname.
 
 ```bash
---cors-origin 'https://assigned-name.otnl.link'
+--allowed-host 127.0.0.1 --allowed-host localhost \
+  --allowed-host assigned-name.otnl.link \
+  --cors-origin 'https://assigned-name.otnl.link'
 ```
+
+The host list admits the forwarded HTTP `Host` and retains local access.
+It replaces automatic host admission. Browser mutations also require the
+exact HTTPS origin. See [host validation](public-direct.md#review-configuration).
 
 Do not use a wildcard origin. It permits read-only CORS but does not authorize
 uploads, deletion, NOTE, SMUGGLE, Advanced requests, or WebSocket notes.
 
 ## Stop and remove
 
-Stop SSH first, then xferry. After copying any required test evidence, remove
-the dedicated directory:
+Stop SSH first, then the foreground server with `Ctrl+C`. In the original
+terminal, check which paths belong to this test before removing anything.
 
 ```bash
-XFERRY_TUNNEL_DIR=/tmp/xferry-tunnel-demo
-test "$XFERRY_TUNNEL_DIR" = /tmp/xferry-tunnel-demo
-find "$XFERRY_TUNNEL_DIR" -depth -delete
+xferry config show --all --config "${XFERRY_TUNNEL_DIR:?}/xferry.ini"
 ```
 
-This deletes the generated credentials and shared files. Private notes remain
-in the automatically selected state directory; consult `xferry config show --all`
-with the same files folder when locating state for intentional cleanup. Do not terminate unrelated processes by a broad process name.
+Private state is tied to the absolute profile path. Selecting a new files
+folder alone does not isolate notes or transfer journals. Review the private
+state location separately from the printed test directory. After saving any
+required evidence, remove only the verified test files and credentials or
+discard the isolated VM. Never delete a shared parent directory.

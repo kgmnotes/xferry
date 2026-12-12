@@ -1,15 +1,17 @@
 # Public deployment
 
-Run `xferry setup --backend native` on the server host, or
-`xferry setup --backend docker` for a container. Select Public, then an automatic
-address or your domain. Both backends publish trusted HTTPS on host port 443,
-prepare a 12-character Basic Auth password and print the URL. Later changes use
-`xferry config --instance ID`. Read the [quick start](quick-start.md) for the
-complete journey and [upgrade notes](migration.md) for existing state. The
-[external exposure baseline](security.md#external-exposure-baseline) defines the
-security and proxy requirements for public services.
+For a local trial, follow [Run once](quick-start.md#run-once). Before opening
+a public listener, review the [external exposure baseline](security.md#external-exposure-baseline)
+and, for an existing service, the [upgrade notes](migration.md).
+Use a dedicated folder. People with access to the service can download or
+delete existing files there.
 
 ## HTTPS requirements
+
+Native and Docker setup offer an automatic address or your domain on host
+port **443**. The table describes the corresponding `https_mode` settings and
+the separate option for operator-managed certificates. Configure `files` in
+the profile. The setup wizard only offers the two automated choices.
 
 | Mode | What you provide |
 | --- | --- |
@@ -24,25 +26,35 @@ port or NAT mapping needs to be resolved before setup can complete. The
 public port 80. `acme_server=staging` is for tests and produces certificates that
 browsers do not trust. `self-signed` is suitable for lab/private use.
 
-A scripted domain setup:
+## Install on the server
+
+Install the [CLI](quick-start.md#install-the-cli) on the server. Run
+`xferry setup --backend native` for a systemd service or
+`xferry setup --backend docker` for a container and select Public.
+For your own domain, replace both the hostname and the folder in this example.
 
 ```console
 xferry setup --backend native --access public --domain files.example.com --files-dir /srv/share
 ```
 
+Review the setup plan and save the printed URL, username, password and
+deployment ID securely. Use that ID in place of `ID` below.
+
 ## Review configuration
 
 ```console
-xferry config check
-xferry config show --all
-xferry config explain allowed_hosts
+xferry config check --instance ID
+xferry config show --all --instance ID
+xferry config explain allowed_hosts --instance ID
+xferry doctor --instance ID --deep
 ```
 
 Public mode requires trusted HTTPS, protected file-backed authentication,
 working request-authority admission, finite upload capacity and enabled body and
 stream timeouts. It rejects wildcard browser CORS. Use the generated defaults,
 then adjust only limits needed for the workload. All settings and examples are
-listed in [the reference](settings.md).
+listed in [the reference](settings.md). Change the deployment with
+`xferry config --instance ID`.
 
 `allowed_hosts` admits HTTP Host names/IPs, independently of CORS origins.
 INI/environment values use whitespace; CLI `--allowed-host` can be repeated.
@@ -63,16 +75,17 @@ For manually managed containers, pin a release version or
 `ghcr.io/kgmnotes/xferry@sha256:${XFERRY_DIGEST}` and retain configuration and
 volumes. The generated deployment already pins its image.
 
-Probe from another network with normal certificate verification:
+Probe from another network with normal certificate verification. Replace
+`USER` and the example URL with the setup values. curl prompts for the password.
 
 ```console
 curl --fail-with-body --user USER --request PING https://files.example.com/
 ```
 
-Require HTTP 200 and `"health":"ready"`, then perform a small file lifecycle
-check. Store the password securely. Use the credentials action in `xferry config`
-to replace it; no inline password setting is needed.
+Require HTTP 200 and `"health":"ready"`, then [send and retrieve a small file](quick-start.md#send-a-first-file).
+To rotate the password, use `xferry credentials reset --instance ID`, save the
+new credentials and repeat the health check.
 
-For recovery, preserve data and use `xferry rollback` or the previous tested
+For recovery, preserve data and use [managed rollback](operations.md#update-or-roll-back) or the previous tested
 manual image digest/configuration. Restore traffic after authenticated health
 and file operations pass. See [Operations](operations.md).

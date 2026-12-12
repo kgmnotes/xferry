@@ -4,6 +4,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Documentation
+
+- Add a local preview profile and clarify foreground setup, transfer recovery,
+  managed upgrades and rollback, and browser automation.
+
 ## [0.5.2] - 2026-12-12
 
 ### Added
