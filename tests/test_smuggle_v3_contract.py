@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -254,10 +254,9 @@ def test_age_cleanup_does_not_delete_claimed_artifact(tmp_path) -> None:
             max_total_bytes=None,
         ),
         token_factory=lambda _size: "0000000000000001",
-        clock=lambda: 100.0,
+        clock=lambda: time.time() + 100,
     )
     artifact = store.write(b"claimed", ".html")
-    os.utime(artifact, (1.0, 1.0))
     assert store.claim(artifact)
 
     assert store.cleanup() == 0
@@ -287,6 +286,8 @@ def test_server_startup_removes_only_regular_generated_artifacts(tmp_path) -> No
     (tmp_path / "index.html").write_text("<html>ok</html>", encoding="utf-8")
     uploads = tmp_path / "uploads"
     uploads.mkdir()
+    server = make_server(root_dir=str(tmp_path), quiet=True)
+    owned = server._write_smuggle_temp_artifact(b"generated", ".html")
     stale = uploads / "smuggle_0123456789abcdef.html"
     stale.write_bytes(b"stale")
     ordinary = uploads / "keep.html"
@@ -298,7 +299,8 @@ def test_server_startup_removes_only_regular_generated_artifacts(tmp_path) -> No
 
     make_server(root_dir=str(tmp_path), quiet=True)
 
-    assert not stale.exists()
+    assert not owned.exists()
+    assert stale.read_bytes() == b"stale"
     assert ordinary.read_bytes() == b"ordinary"
     assert symlink.is_symlink()
     assert target.read_bytes() == b"outside"

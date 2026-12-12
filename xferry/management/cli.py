@@ -7,7 +7,9 @@ import json
 import os
 import shlex
 import sys
-from collections.abc import Callable, Mapping, Sequence
+import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, cast
@@ -64,6 +66,43 @@ class ManagementContext:
 
 
 CommandHandler = Callable[[argparse.Namespace, ManagementContext], int]
+
+
+class _MutationInterrupted(Exception):
+    """The backend may already have changed state."""
+
+
+@contextmanager
+def _applying(enabled: bool = True) -> Iterator[None]:
+    """Separate cancellation of prompts and previews from interrupted mutations."""
+    try:
+        yield
+    except (KeyboardInterrupt, EOFError):
+        if enabled:
+            raise _MutationInterrupted from None
+        raise
+
+
+def _interrupted_result(args: argparse.Namespace) -> OperationResult:
+    from .deployment import OperationResult
+
+    if args.target == "portable":
+        actions = ["xferry config check --config FILE"]
+    else:
+        # A raw selector can be a path. Only include validated IDs in guidance.
+        identity = getattr(getattr(args, "instance_record", None), "id", args.instance)
+        selector = ""
+        if isinstance(identity, str):
+            try:
+                selector = f" --instance {uuid.UUID(identity)}"
+            except ValueError:
+                pass
+        actions = [f"xferry {action}{selector}" for action in ("status", "doctor")]
+    return OperationResult(
+        130,
+        "Operation interrupted. Check the current state before retrying.",
+        details={"code": "operation_interrupted", "next_actions": actions},
+    )
 
 
 class _Parser(argparse.ArgumentParser):
@@ -357,15 +396,17 @@ def _config_handler(args: argparse.Namespace, context: ManagementContext) -> int
                 def configure() -> OperationResult:
                     return app.configure(args.instance_record, changes, apply=not args.dry_run)
 
-                result = (
-                    _application_call(app, _terminal(context), configure)
-                    if sys.stdin.isatty() and not args.json and not args.dry_run
-                    else configure()
-                )
+                with _applying(not args.dry_run):
+                    result = (
+                        _application_call(app, _terminal(context), configure)
+                        if sys.stdin.isatty() and not args.json and not args.dry_run
+                        else configure()
+                    )
                 return _render_application_result(
                     result, json_output=args.json, language=context.language.code
                 )
-            changed = change_configuration(path, changes, target=target, dry_run=args.dry_run)
+            with _applying(not args.dry_run):
+                changed = change_configuration(path, changes, target=target, dry_run=args.dry_run)
             if args.json:
                 print(
                     json.dumps(
@@ -457,9 +498,13 @@ def _render_application_result(
         print(translator.managed_text("message", result.message), file=output)
         if result.plan:
             for step in result.plan.steps:
-                print(f"  {step}", file=output)
+                print("  " + translator.managed_text("message", step), file=output)
+            for removed in result.plan.removes:
+                print(translator.get("removes_text", path=removed), file=output)
             for retained in result.plan.retains:
                 print(translator.get("retained_text", path=retained), file=output)
+            for uncertain in result.plan.uncertain:
+                print(translator.get("uncertain_text", path=uncertain), file=output)
         if result.state:
             state = result.state
             print(
@@ -477,6 +522,12 @@ def _render_application_result(
         if result.url:
             print(f"URL: {result.url}", file=output)
         for name, value in result.details.items():
+            if (
+                result.plan
+                and result.plan.action in {"purge", "uninstall"}
+                and name in {"dry_run", "code"}
+            ):
+                continue
             if name == "checks" and isinstance(value, Mapping):
                 for check_name, check in value.items():
                     if isinstance(check, Mapping):
@@ -682,8 +733,11 @@ def _setup_handler(args: argparse.Namespace, context: ManagementContext) -> int:
                 if not accepted:
                     return 0
         try:
-            result = _setup_call(app, ui, options, dry_run=args.dry_run, show_progress=interactive)
-        except KeyboardInterrupt:
+            with _applying(not args.dry_run):
+                result = _setup_call(
+                    app, ui, options, dry_run=args.dry_run, show_progress=interactive
+                )
+        except _MutationInterrupted:
             if not interactive:
                 raise
             ui.message(
@@ -715,7 +769,8 @@ def _credentials_handler(args: argparse.Namespace, context: ManagementContext) -
     if args.target == "portable":
         from .configuration import reset_portable_password
 
-        result = reset_portable_password(Path(args.config))
+        with _applying():
+            result = reset_portable_password(Path(args.config))
         if args.json:
             print(json.dumps({"exit_code": result.exit_code, "message": result.message}))
         else:
@@ -725,8 +780,10 @@ def _credentials_handler(args: argparse.Namespace, context: ManagementContext) -
         return result.exit_code
     from .application import default_application
 
+    with _applying():
+        changed = default_application().credentials(args.instance_record)
     return _render_application_result(
-        default_application().credentials(args.instance_record),
+        changed,
         json_output=args.json,
         language=context.language.code,
     )
@@ -766,6 +823,12 @@ def _persistent_handler(args: argparse.Namespace, context: ManagementContext) ->
                 )
                 if preview.exit_code:
                     return preview.exit_code
+                if (
+                    preview.plan is None
+                    or preview.plan.action != "purge"
+                    or preview.plan.instance_id != instance.id
+                ):
+                    raise ValueError("cannot confirm purge without a matching resource preview")
                 confirmed = confirm(
                     context.language.code,
                     context.translator.get("purge_prompt"),
@@ -773,8 +836,11 @@ def _persistent_handler(args: argparse.Namespace, context: ManagementContext) ->
                 )
                 if not confirmed:
                     return 0
+                options["reviewed_plan"] = preview.plan
             options.update(purge=args.purge, confirmed=confirmed, dry_run=args.dry_run)
-        result = app.operate(args.command, instance, **options)
+        mutating = args.command not in {"status", "logs"} and not options.get("dry_run", False)
+        with _applying(mutating):
+            result = app.operate(args.command, instance, **options)
     return _render_application_result(result, json_output=args.json, language=context.language.code)
 
 
@@ -1039,7 +1105,13 @@ def _run_management(command: str, argv: Sequence[str], context: ManagementContex
                 if command == "setup" and getattr(args, "wizard_prepared", False)
                 else [command, *argv]
             )
-            return _privileged(forwarded, context)
+            applies = (
+                command not in {"status", "logs", "doctor"}
+                and not getattr(args, "dry_run", False)
+                and (command != "config" or args.action == "set")
+            )
+            with _applying(applies):
+                return _privileged(forwarded, context)
         if command == "setup":
             return _setup_handler(args, context)
         if command == "config":
@@ -1047,6 +1119,10 @@ def _run_management(command: str, argv: Sequence[str], context: ManagementContex
         if command == "credentials":
             return _credentials_handler(args, context)
         return _persistent_handler(args, context)
+    except _MutationInterrupted:
+        return _render_application_result(
+            _interrupted_result(args), json_output=args.json, language=context.language.code
+        )
     except (Back, EOFError, KeyboardInterrupt):
         return 0
     except (OSError, ValueError, RuntimeError) as exc:

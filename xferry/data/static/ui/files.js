@@ -167,6 +167,7 @@ const filesState = {
     sortDirection: 'asc',
     activePath: '/',
     browsePhase: 'idle',
+    mutationPhase: 'idle',
     lastSuccessfulPath: null,
     lastSuccessfulItems: [],
     lastSuccessfulTotalItems: 0,
@@ -189,6 +190,23 @@ function isFileDeleteSupported() {
         || isServerMethodInGroup('DELETE', 'files');
 }
 
+function canMutateFiles() {
+    return isFileDeleteSupported() && !filesState.listActionsDisabled
+        && filesState.mutationPhase === 'idle';
+}
+
+async function runFileMutation(phase, operation) {
+    if (!canMutateFiles()) return;
+    filesState.mutationPhase = phase;
+    refreshFilesMethodAvailability();
+    try {
+        await operation();
+    } finally {
+        filesState.mutationPhase = 'idle';
+        refreshFilesMethodAvailability();
+    }
+}
+
 function isSmuggleSupported() {
     const methodSupported = typeof isServerMethodInGroup !== 'function'
         || isServerMethodInGroup('SMUGGLE', 'files');
@@ -206,8 +224,11 @@ function refreshFilesMethodAvailability() {
     if (browseRefreshBtn) browseRefreshBtn.disabled = !browseSupported;
     if (browsePathInput) browsePathInput.disabled = !browseSupported;
     if (clearUploadsBtn) {
-        clearUploadsBtn.disabled = !isFileDeleteSupported() || filesState.listActionsDisabled;
+        clearUploadsBtn.disabled = !canMutateFiles();
     }
+    serverFilesEl?.querySelectorAll('[data-file-action="delete"]').forEach(button => {
+        button.disabled = !canMutateFiles();
+    });
     updateSelectedUploadsButton();
     syncFilesListControls();
 }
@@ -549,9 +570,7 @@ function announceFilesSelectionCount() {
 function updateSelectedUploadsButton() {
     const selectedCount = filesState.selectedPaths.size;
     if (deleteSelectedUploadsBtn) {
-        deleteSelectedUploadsBtn.disabled = !isFileDeleteSupported()
-            || filesState.listActionsDisabled
-            || selectedCount === 0;
+        deleteSelectedUploadsBtn.disabled = !canMutateFiles() || selectedCount === 0;
         deleteSelectedUploadsBtn.dataset.count = String(selectedCount);
         const deleteLabel = selectedCount > 0
             ? t('deleteSelectedFilesCount').replace('{0}', String(selectedCount))
@@ -610,11 +629,12 @@ function setFilesListActionsDisabled(disabled) {
     if (serverFilesEl) {
         serverFilesEl.dataset.stale = String(filesState.listActionsDisabled);
         serverFilesEl.querySelectorAll('button, input').forEach(control => {
-            control.disabled = filesState.listActionsDisabled;
+            control.disabled = control.dataset.fileAction === 'delete'
+                ? !canMutateFiles() : filesState.listActionsDisabled;
         });
     }
     if (clearUploadsBtn) {
-        clearUploadsBtn.disabled = !isFileDeleteSupported() || filesState.listActionsDisabled;
+        clearUploadsBtn.disabled = !canMutateFiles();
     }
     updateSelectedUploadsButton();
     syncFilesListControls();
@@ -669,6 +689,7 @@ function createInspectionInfoUrl(path) {
 
 function createFileActionButton(className, action, encodedPath, label, text) {
     const button = document.createElement('button');
+    if (action === 'delete') button.disabled = !canMutateFiles();
     button.type = 'button';
     button.className = className;
     button.dataset.fileAction = action;
@@ -1828,7 +1849,7 @@ function getClearUploadsDialogOrigin(triggerEl = null) {
 }
 
 async function clearUploads(triggerEl = null) {
-    if (!isFileDeleteSupported() || filesState.listActionsDisabled) {
+    if (!canMutateFiles()) {
         return;
     }
 
@@ -1843,6 +1864,10 @@ async function clearUploads(triggerEl = null) {
     });
     if (!confirmed) return;
 
+    return runFileMutation('clearing', () => clearConfirmedUploads(dialogOrigin));
+}
+
+async function clearConfirmedUploads(dialogOrigin) {
     dismissFilesToast();
     announceLiveRegion('filesResponseAreaLive', t('clearUploadsRunning'));
     setExchangeInspector('files', {
@@ -1977,7 +2002,7 @@ async function clearUploads(triggerEl = null) {
 }
 
 async function deleteSelectedUploadFiles(triggerEl = null) {
-    if (!isFileDeleteSupported() || filesState.listActionsDisabled) {
+    if (!canMutateFiles()) {
         return;
     }
 
@@ -1994,6 +2019,10 @@ async function deleteSelectedUploadFiles(triggerEl = null) {
     });
     if (!confirmed) return;
 
+    return runFileMutation('deleting', () => deleteConfirmedSelection(paths, triggerEl));
+}
+
+async function deleteConfirmedSelection(paths, triggerEl) {
     dismissFilesToast();
     const deleted = [];
     const errors = [];
@@ -2088,7 +2117,7 @@ async function deleteSelectedUploadFiles(triggerEl = null) {
 
 // ===== DELETE file =====
 async function deleteFile(path, triggerEl = null) {
-    if (!isFileDeleteSupported() || filesState.listActionsDisabled) {
+    if (!canMutateFiles()) {
         return;
     }
 
@@ -2104,6 +2133,10 @@ async function deleteFile(path, triggerEl = null) {
     });
     if (!confirmed) return;
 
+    return runFileMutation('deleting', () => deleteConfirmedFile(path, triggerEl));
+}
+
+async function deleteConfirmedFile(path, triggerEl) {
     dismissFilesToast();
     announceLiveRegion('filesResponseAreaLive', `${t('deleteBtn')}: ${path}`);
     setExchangeInspector('files', {
@@ -2282,6 +2315,21 @@ app.registerWorkflow('files', {
         browse: browseDirectory,
         'refresh-methods': refreshFilesMethodAvailability,
     },
+    getStatus: () => ({
+        phases: {
+            browse: filesState.browsePhase,
+            details: filesState.fileInfoPhase,
+            mutation: filesState.mutationPhase,
+        },
+        actions: {
+            browse: isFileBrowseSupported() ? { enabled: true } : { enabled: false, reason: 'unsupported_method' },
+        },
+        counts: {
+            selected: filesState.selectedPaths.size,
+            items: filesState.lastSuccessfulItems.length,
+            generation: filesState.browseGeneration,
+        },
+    }),
     getState: () => ({
         selectedCount: filesState.selectedPaths.size,
         browseGeneration: filesState.browseGeneration,

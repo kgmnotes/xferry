@@ -555,14 +555,15 @@ class NotepadService:
         truncated = False
         examined = 0
 
-        for enc_path in notes_dir.glob("*.enc"):
-            if examined >= limit:
-                truncated = True
-                break
-            examined += 1
-            note_id = enc_path.stem
-            if is_valid_note_id(note_id):
-                notes.append(self._note_record(note_id, enc_path))
+        with self._notes_lock:
+            for enc_path in notes_dir.glob("*.enc"):
+                if examined >= limit:
+                    truncated = True
+                    break
+                examined += 1
+                note_id = enc_path.stem
+                if is_valid_note_id(note_id):
+                    notes.append(self._note_record(note_id, enc_path))
 
         notes.sort(key=lambda note: note.updated_at, reverse=True)
         if self._metrics is not None:
@@ -576,26 +577,27 @@ class NotepadService:
     def load_note(self, note_id: str) -> LoadNoteResult:
         """Load a note's ciphertext and metadata."""
         _notes_dir, enc_path, _meta_path = self._resolve_note_paths(note_id)
-        if not enc_path.exists():
-            raise NotepadServiceError(
-                404,
-                "Note not found",
-                code="resource_not_found",
-                field="id",
-                details={"resource": "note"},
-            )
+        with self._notes_lock:
+            if not enc_path.exists():
+                raise NotepadServiceError(
+                    404,
+                    "Note not found",
+                    code="resource_not_found",
+                    field="id",
+                    details={"resource": "note"},
+                )
 
-        try:
-            raw_data = enc_path.read_bytes()
-        except OSError as exc:
-            logger.error("Note load failed: %s", exc)
-            raise NotepadServiceError(
-                500,
-                "Failed to read note",
-                code="internal_error",
-            ) from exc
+            try:
+                raw_data = enc_path.read_bytes()
+            except OSError as exc:
+                logger.error("Note load failed: %s", exc)
+                raise NotepadServiceError(
+                    500,
+                    "Failed to read note",
+                    code="internal_error",
+                ) from exc
 
-        note = self._note_record(note_id, enc_path)
+            note = self._note_record(note_id, enc_path)
         return LoadNoteResult(
             note=note,
             data_b64=base64.b64encode(raw_data).decode("ascii"),
@@ -604,16 +606,16 @@ class NotepadService:
     def delete_note(self, note_id: str) -> DeleteNoteResult:
         """Delete a note's ciphertext and metadata sidecar."""
         _notes_dir, enc_path, meta_path = self._resolve_note_paths(note_id)
-        if not enc_path.exists():
-            raise NotepadServiceError(
-                404,
-                "Note not found",
-                code="resource_not_found",
-                field="id",
-                details={"resource": "note"},
-            )
-
         with self._notes_lock:
+            if not enc_path.exists():
+                raise NotepadServiceError(
+                    404,
+                    "Note not found",
+                    code="resource_not_found",
+                    field="id",
+                    details={"resource": "note"},
+                )
+
             try:
                 enc_path.unlink(missing_ok=True)
                 meta_path.unlink(missing_ok=True)

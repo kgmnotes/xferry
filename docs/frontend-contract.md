@@ -3,7 +3,7 @@
 The bundled UI is a no-build vanilla JavaScript application. Its only
 intentional application global is `window.XferryApp`, created by
 `static/ui/bootstrap.js`. Workflow files use private closures and register
-commands and redacted state through that namespace.
+commands, workflow snapshots and redacted status through that namespace.
 
 ## Load order
 
@@ -36,28 +36,65 @@ in the [developer guide](developer-guide.md#testing-and-documentation-convention
 
 `XferryApp.describe()` lists registered services, workflow commands, events,
 and semantic DOM keys. The supported namespace methods are `service`,
-`invoke`, `getState`, `on`, `emit`, `element`, `describe`, and
+`invoke`, `getState`, `getWorkflowStatus`, `on`, `emit`, `element`, `describe`, and
 `unexpectedGlobals`.
 
 Workflow groups are `upload`, `requests`, `encrypted-transfer`, `files`,
-`advanced`, and `notepad`.
+`advanced`, `smuggle`, and `notepad`.
 Ordinary production workflows use the shared `http.request` service. Its
 test-only adapter controls allow deterministic browser regression tests without
 adding writable globals. Encrypted transfers use their own bounded, cancellable
 retry transport to report byte progress and recover from interrupted requests.
 
-The Upload workflow keeps `compare` as the profile-comparison command and
-registers `compare-methods` for method comparison. Both commands are
-mutating, confirmed workflows: they send the selected file sequentially and
-create one server-side file per comparison case. They are not dry runs.
+Use `upload.compile-request` to prepare a request and `upload.send` to send
+the pending queue. Only invoke mutating commands when authorized.
 
 The Advanced workflow uses the public session endpoints and the
 `X-XFerry-Advanced-Session` header. The token remains in closure memory and
 transient request headers. There is no UI-only Advanced API.
 
+## Workflow status for automation
+
+Read status after registration. The call is synchronous and returns a new
+frozen object with frozen sections and action records. It performs no network,
+DOM or storage writes. It contains only phase tokens, registered action names,
+boolean availability, stable disabled reasons and nonnegative integer counts.
+`getState` remains available to existing callers. Its detailed fields may
+include user input, paths and error messages. Keep those out of diagnostics.
+
+```js
+const app = window.XferryApp;
+const commands = app.describe().workflows.requests;
+const { phases, actions, counts } = app.getWorkflowStatus("requests");
+const progress = [phases.execution, counts.completed, counts.total];
+const canRequestStop = commands.includes("stop") && actions.stop.enabled;
+```
+
+An enabled action has `{ enabled: true }`. A disabled one also explains why,
+for example `{ enabled: false, reason: "no_batch" }`. Check again when invoking.
+Availability covers workflow state. Argument validation, user confirmations,
+capability discovery and server admission still apply. A command missing from
+`actions` has no advertised availability. Discover it through `describe()`.
+A workflow without a status provider returns three empty sections.
+
+| Workflow | Phase keys | Actions with availability |
+| --- | --- | --- |
+| `upload` | batch, result | send |
+| `files` | browse, details, mutation | browse |
+| `requests` | request, execution, matrix, preview, response | send, run-all, stop |
+| `advanced` | dispatch, session, preview | send |
+| `notepad` | session, connection, list, editor, save, mutation | save, refresh, delete-note, delete-selected, clear-notes |
+| `smuggle` | capability | show-dialog |
+| `encrypted-transfer` | capability, transfer, lists, deletion | start, enqueue, queue-remove, pause, resume, cancel, cancel-remote, refresh, unlock, download-client, download-server, clear-download-cache, show-cached-download |
+
+Use `counts.pendingDeletes` with the encrypted deletion phase to distinguish
+deferred cleanup from a current transfer. A stale Files listing still shows the
+last successful items. For the browser and backend transitions behind these
+observations, see [state machines and recovery](state-machines.md).
+
 ## Requests batch execution
 
-**Stop after current check** applies to both **Run all** and **Rerun issues**.
+**Stop after current check** (`XferryApp.invoke("requests", "stop")`) applies to both **Run all** and **Rerun issues**.
 The current logical check finishes, including its demo-file preparation and
 primary request; the next check does not start. Completed server operations are
 not rolled back. While stopping, another single request or batch cannot start
@@ -208,8 +245,8 @@ choice wins over later live updates.
 The visible file queue is the selection summary; the duplicate selected-file
 count remains screen-reader-only. On desktop the Send button is placed beside
 the file drop zone at the same height, while narrow screens stack a compact
-button below it. Profile and method comparison controls remain implemented but
-are hidden from the default Upload interface.
+button below it. Selecting a profile or method updates the preview. A pending
+row removed during a batch is skipped even if another file has the same name.
 
 After one successful upload, the existing inline status shows the HTTP status,
 canonical saved server path, and response-reported size. A multi-file result
@@ -222,9 +259,9 @@ result card or corner notification.
 - Build user-controlled file and note lists with DOM APIs and `textContent`.
 - Pass technical request and response output through inspector redaction before
   storing, copying, or downloading it.
-- Expose only status and counts in workflow snapshots. In particular, Upload
-  status metadata may be rendered locally but filenames and saved paths must
-  not be returned by `getState()`.
+- Keep workflow status limited to phases, actions and counts. Upload status
+  metadata may be rendered locally. Exclude filenames and saved paths from the
+  Upload `getState()` snapshot too.
 - Keep session IDs, derived keys, note bodies, filenames, and note titles out
   of diagnostic state.
 - Never place Advanced tokens, payload keys, plaintext, or ciphertext in logs,

@@ -21,8 +21,10 @@ from xferry.management.deployment import (
     OwnershipReceipt,
     load_manifest,
     resource_receipt,
+    resource_unchanged,
     write_manifest,
 )
+from xferry.management.health import HealthResult
 from xferry.management.instances import (
     Instance,
     discover_instances,
@@ -203,9 +205,16 @@ def native(tmp_path, running=False):
     write_manifest(manifest, spec)
     register_instance(manifest)
     instance = Instance(spec.instance_id, "native", profile, manifest)
-    backend = NativeBackend(runner, layout=layout, effective_uid=lambda: 0, root_uid=os.getuid())
-    backend._health = lambda spec: True
-    app = ManagementApplication(runner=runner, native_backend=backend)
+    backend = NativeBackend(
+        runner,
+        layout=layout,
+        effective_uid=lambda: 0,
+        root_uid=os.getuid(),
+        health_check=lambda *_args: HealthResult(True, "healthy"),
+    )
+    app = ManagementApplication(
+        runner=runner, native_backend=backend, layout=layout, effective_uid=backend.effective_uid
+    )
     return app, instance, runner, layout
 
 
@@ -385,6 +394,71 @@ def test_failed_config_apply_restores_previous_profile_and_runtime(tmp_path, bac
     assert app.observe(item).running is True
 
 
+def test_native_folder_switch_requires_coordinated_storage_and_healthy_restart(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from xferry.management.system import FilesystemTransaction
+
+    app, item, runner, layout = native(tmp_path, running=True)
+    new_folder = tmp_path / "replacement"
+    change = {"files_dir": str(new_folder)}
+    pending = layout.data_root / ".xferry/encrypted-uploads/pending"
+    pending.parent.mkdir(parents=True)
+    pending.write_bytes(b"upload")
+    with pytest.raises(ValueError, match="coordinated storage migration"):
+        app.configure(item, change, apply=True)
+    assert pending.read_bytes() == b"upload" and not runner.commands
+    pending.unlink()
+
+    account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+    monkeypatch.setattr("pwd.getpwnam", lambda name: account)
+    monkeypatch.setattr(
+        "xferry.management.native_backend.FilesystemTransaction",
+        lambda: FilesystemTransaction(chown=lambda *_args: None),
+    )
+    health = iter((False, True, True))
+    monkeypatch.setattr(app._native_backend, "_health", lambda spec: next(health))
+    paths = (layout.unit_file, item.manifest, layout.config_file, item.config)
+    before = {path: path.read_bytes() for path in paths}
+    failed = app.configure(item, change, apply=True)
+    assert failed.exit_code == 1 and "runtime state restored" in failed.message
+    assert {path: path.read_bytes() for path in paths} == before
+
+    result = app.configure(item, change, apply=True)
+    assert result.exit_code == 0 and result.details["applied"] and result.state.running
+    assert item.spec.files_dir == new_folder and new_folder.is_dir()
+    assert f"BindPaths={new_folder}:" in layout.unit_file.read_text()
+
+
+@pytest.mark.parametrize("backend", ["native", "docker"])
+@pytest.mark.parametrize("failures", [1, 2])
+def test_failed_password_change_restores_receipt_and_allows_retry(tmp_path, backend, failures):
+    if backend == "native":
+        app, item, runner, layout = native(tmp_path, running=True)
+        secret = layout.auth_file
+        runner.fail_restart = failures
+    else:
+        app, item, runner = docker(tmp_path)
+        secret = item.config.parent / "secrets/xferry_auth"
+        runner.fail_up = failures
+    previous = secret.read_text()
+    password = "replacement-password"
+    failed = app.credentials(item, password=password)
+
+    assert failed.exit_code == 1 and failed.credentials is None
+    assert ("previous credentials restored" if failures == 1 else "xferry doctor") in failed.message
+    assert secret.read_text() == previous
+    receipt = next(r for r in item.spec.ownership.resources if r.path == str(secret))
+    assert resource_unchanged(receipt)
+    retried = app.credentials(item, password=password)
+    assert retried.exit_code == 0 and retried.credentials.password == password
+    assert secret.read_text() == f"admin:{password}\n"
+    output = json.dumps([failed.to_json(), retried.to_json(), runner.commands])
+    assert password not in output and previous.strip().split(":", 1)[1] not in output
+
+
 @pytest.mark.parametrize("backend", ["native", "docker"])
 def test_preview_and_cas_never_overwrite_a_concurrent_edit(tmp_path, backend):
     app, item, runner, *_ = native(tmp_path) if backend == "native" else docker(tmp_path)
@@ -408,15 +482,65 @@ def test_default_health_is_not_checked_and_doctor_works_for_both(tmp_path, backe
     assert "oldpassword" not in json.dumps(result.to_json())
 
 
+@pytest.mark.parametrize("backend", ["native", "docker"])
+def test_deep_doctor_probes_only_running_servers_with_network_enabled(tmp_path, backend):
+    if backend == "native":
+        app, item, runner, _ = native(tmp_path)
+        checks = []
+
+        def ping(endpoint, username, password, timeout):
+            assert (endpoint.port, username, password) == (8080, "admin", "oldpassword")
+            checks.append(endpoint)
+            return HealthResult(True, "healthy")
+
+        app._native_backend.health_check = ping
+    else:
+        app, item, runner = docker(tmp_path)
+        assert app.operate("stop", item).exit_code == 0
+    runner.commands.clear()
+    assert app.doctor(item, deep=True).state.health == "not_checked"
+    assert app.operate("start", item, dry_run=True).state.state == "stopped"
+    assert app.operate("start", item).state.running
+    assert app.doctor(item, deep=True, skip_network=True).state.health == "not_checked"
+    result = app.doctor(item, deep=True)
+    assert result.exit_code == 0 and result.state.health == "healthy"
+    assert result.details["checks"]["health"]["status"] == "healthy"
+    if backend == "native":
+        assert len(checks) == 1
+    else:
+        assert sum("exec" in cmd for cmd in runner.commands) == 1
+
+
+@pytest.mark.parametrize("backend", ["native", "docker"])
+def test_logs_use_selected_service_and_honor_limits(tmp_path, backend):
+    app, item, runner, *_ = native(tmp_path) if backend == "native" else docker(tmp_path)
+    with pytest.raises(ValueError, match="log lines"):
+        app.operate("logs", item, lines=0)
+    result = app.operate("logs", item, lines=25, since="2026-01-01", follow=True)
+    assert result.exit_code == 0 and result.details["logs"] == ""
+    command = runner.commands[-1]
+    assert command[command.index("--since") + 1] == "2026-01-01" and "--follow" in command
+    if backend == "native":
+        assert command[:5] == ("journalctl", "--unit", "xferry.service", "--lines", "25")
+    else:
+        assert item.spec.backend_options["project"] in command and command[-1] == "xferry"
+        assert command[command.index("--tail") + 1] == "25"
+
+
 def test_compose_update_and_rollback_preserve_credentials_and_stop_state(tmp_path):
     app, item, runner = docker(tmp_path)
+    original_version = item.spec.artifact["version"]
     app.operate("stop", item)
     password = (item.config.parent / "secrets/xferry_auth").read_bytes()
     runner.next_image = IMAGE_NEXT
     assert app.operate("update", item, version="0.5.1").exit_code == 0
     assert item.spec.artifact["image"] == IMAGE_NEXT
     assert app.observe(item).state == "stopped"
-    assert app.operate("rollback", item).exit_code == 0
+    rollback = app.operate("rollback", item)
+    assert rollback.exit_code == 0 and rollback.code == "rollback_complete"
+    assert rollback.details["rollback"] == "not_needed"
+    assert rollback.details["before"] == "0.5.1"
+    assert rollback.details["target"] == rollback.details["active"] == original_version
     assert item.spec.artifact["image"] == IMAGE
     assert app.observe(item).state == "stopped"
     assert (item.config.parent / "secrets/xferry_auth").read_bytes() == password
@@ -428,9 +552,20 @@ def test_failed_compose_update_restores_pinned_artifact(tmp_path):
     runner.next_image, runner.fail_up = IMAGE_NEXT, 1
     result = app.operate("update", item, version="0.5.1")
     assert result.exit_code == 1
+    assert result.code == "update_failed" and result.details["rollback"] == "restored"
+    assert result.details["active"] == item.spec.artifact["version"]
     assert {p: p.read_bytes() for p in before} == before
     assert not (item.config.parent / ".xferry-history.json").exists()
     assert app.observe(item).running
+
+
+def test_incomplete_compose_recovery_does_not_guess_the_active_version(tmp_path):
+    app, item, runner = docker(tmp_path)
+    runner.next_image, runner.fail_up = IMAGE_NEXT, 2
+    result = app.operate("update", item, version="0.5.1")
+    assert result.exit_code == 1 and result.code == "restore_incomplete"
+    assert result.details["rollback"] == "incomplete" and result.details["active"] is None
+    assert result.next_actions == (f"xferry doctor --instance {item.id}",)
 
 
 @pytest.mark.parametrize("backend", ["native", "docker"])
@@ -573,6 +708,102 @@ def test_direct_adapter_purge_refuses_before_validation_observation_or_commands(
     assert not item.manifest.exists()
 
 
+@pytest.mark.parametrize("backend", ["native", "docker"])
+@pytest.mark.parametrize("purge", [False, True])
+def test_removal_preview_is_read_only_and_uses_receipts(tmp_path, backend, purge):
+    if backend == "native":
+        app, item, runner, layout = native(tmp_path, running=True)
+        auth, runtime = layout.auth_file, str(layout.release_root)
+        private = str(layout.data_root)
+        spec = item.spec
+        write_manifest(
+            item.manifest,
+            replace(spec, ownership=replace(spec.ownership, accounts=("user:xferry",))),
+        )
+        conditional = "user:xferry"
+    else:
+        app, item, runner = docker(tmp_path)
+        auth = item.config.parent / "secrets/xferry_auth"
+        runtime = "docker-project:" + item.spec.backend_options["project"]
+        private = "docker-volume:" + item.spec.backend_options["state_storage"]["name"]
+        conditional = str(item.config.parent)
+    item.config.write_text(item.config.read_text() + "\n# operator edit\n")
+    spec = item.spec
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    runner.commands.clear()
+    result = app.operate("uninstall", item, dry_run=True, purge=purge)
+    assert result.exit_code == 0 and result.code == (
+        "purge_dry_run" if purge else "uninstall_dry_run"
+    )
+    assert runner.running
+    assert not any("down" in command or "disable" in command for command in runner.commands)
+    assert before == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    assert auth.read_text().strip() not in json.dumps(result.to_json())
+    plan = result.plan
+    assert plan.instance_id == item.id
+    assert runtime in plan.removes
+    assert str(spec.files_dir) in plan.retains and str(item.config) in plan.retains
+    for path in (str(auth), str(item.manifest), private):
+        assert path in (plan.removes if purge else plan.retains)
+    assert conditional in (plan.uncertain if purge else plan.retains)
+    assert set(plan.retains).isdisjoint(plan.removes)
+
+
+def test_native_purge_preview_preserves_nested_public_files_and_symlinks(tmp_path):
+    app, item, _, layout = native(tmp_path)
+    files = layout.data_root / "files"
+    files.mkdir()
+    notes = layout.data_root / "notes"
+    notes.mkdir()
+    independent = layout.data_root / "link"
+    independent.symlink_to(tmp_path / "elsewhere")
+    write_manifest(item.manifest, replace(item.spec, files_dir=files))
+    preview = app.operate("uninstall", item, purge=True, dry_run=True)
+    assert str(notes) in preview.plan.removes
+    assert str(files) in preview.plan.retains and str(independent) in preview.plan.retains
+    assert str(layout.data_root) not in preview.plan.removes
+
+
+@pytest.mark.parametrize("backend", ["native", "docker"])
+def test_removal_preview_blocks_independently_changed_runtime_files(tmp_path, backend):
+    if backend == "native":
+        app, item, runner, layout = native(tmp_path, running=True)
+        managed = layout.unit_file
+    else:
+        app, item, runner = docker(tmp_path)
+        managed = item.manifest.parent / "compose.yaml"
+    managed.write_text("independent changes")
+    preview = app.operate("uninstall", item, purge=True, dry_run=True)
+    assert preview.exit_code != 0 and preview.code == "uninstall_blocked"
+    assert preview.plan is None and preview.next_actions == (f"xferry doctor --instance {item.id}",)
+    assert runner.running and managed.read_text() == "independent changes"
+
+
+def test_cli_rechecks_the_displayed_purge_plan_before_stopping_docker(
+    tmp_path, monkeypatch, capsys
+):
+    from xferry.management import application, cli
+
+    app, item, runner = docker(tmp_path)
+    monkeypatch.setattr(application, "default_application", lambda: app)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+
+    def confirm(_):
+        out, _ = capsys.readouterr()
+        assert "Будет удалено" in out and str(item.config) in out
+        assert "Сохранено" in out and str(item.spec.files_dir) in out
+        assert "Очистка после проверки" in out
+        item.config.write_text(item.config.read_text() + "\n# edited during review\n")
+        return "yes"
+
+    monkeypatch.setattr("builtins.input", confirm)
+    assert cli.main(["--plain", "--lang", "ru", "uninstall", "--purge"]) == 2
+    _, err = capsys.readouterr()
+    assert "План удаления изменился" in err and "--dry-run --purge" in err
+    assert runner.running and item.manifest.exists()
+    assert not any("down" in command for command in runner.commands)
+
+
 def test_compose_purge_removes_bundle_and_registry_but_preserves_files(tmp_path):
     app, item, _ = docker(tmp_path)
     files = item.spec.files_dir
@@ -695,7 +926,6 @@ def test_native_status_is_read_only_without_root_or_private_profile_access(tmp_p
 
 
 def test_native_update_does_not_claim_independently_edited_unit(tmp_path):
-    from xferry.management.deployment import resource_unchanged
     from xferry.management.releases import ReleaseResult
 
     app, item, _, layout = native(tmp_path)
@@ -816,8 +1046,9 @@ def test_native_uninstall_contract_retains_files_and_conditionally_private_state
     (layout.data_root / "notes/private.txt").write_text("private")
 
     class Releases:
-        def uninstall(self, purge_data, confirmed, dry_run):
+        def uninstall(self, purge_data, confirmed, dry_run, *, verify_ownership):
             assert (purge_data, confirmed, dry_run) == (False, True, False)
+            verify_ownership()
             runner.running = False
             retained_state_path(layout).write_bytes(RETAINED_STATE_CONTENT)
             retained_state_path(layout).chmod(0o600)
@@ -847,8 +1078,9 @@ def _simulate_native_runtime_removal(app, runner, layout):
     from xferry.management.releases import ReleaseResult
 
     class Releases:
-        def uninstall(self, purge_data, confirmed, dry_run):
+        def uninstall(self, purge_data, confirmed, dry_run, *, verify_ownership):
             assert (purge_data, confirmed, dry_run) == (False, True, False)
+            verify_ownership()
             runner.running = False
             retained_state_path(layout).write_bytes(RETAINED_STATE_CONTENT)
             retained_state_path(layout).chmod(0o600)
@@ -857,6 +1089,103 @@ def _simulate_native_runtime_removal(app, runner, layout):
             return ReleaseResult(0, "uninstalled")
 
     app._native_backend.release_manager = Releases()
+
+
+@pytest.mark.parametrize("state", ["retained", "incomplete"])
+def test_native_setup_recovers_missing_runtime_or_unit_without_replacing_access(
+    tmp_path, monkeypatch, state
+):
+    from tests.test_management_setup import FakeRunner, _executor, _seed_release
+    from xferry.management.bootstrap import InstallResult
+    from xferry.management.managed_state import retained_state_path
+
+    app, item, runner, layout = native(tmp_path)
+    assert app.setup(instance_id=item.id).state.state == "stopped"
+    assert not runner.running
+    original = {path: path.read_bytes() for path in (layout.auth_file, item.config)}
+    if state == "retained":
+        _simulate_native_runtime_removal(app, runner, layout)
+        assert app.operate("uninstall", item).exit_code == 0
+        start = app.operate("start", item)
+        assert start.exit_code == 2 and "xferry setup" in start.message
+    else:
+        layout.unit_file.unlink()
+        with pytest.raises(ValueError, match="repair"):
+            app.credentials(item, password="unused")
+    with pytest.raises(ValueError, match="repair"):
+        app.configure(item, {"max_size_mb": 42}, apply=True)
+    status = app.operate("status", item)
+    assert status.state.state == state
+    assert status.exit_code == app.doctor(item, deep=True).exit_code == int(state == "incomplete")
+
+    service = FakeRunner(service_present=False)
+    executor = _executor(tmp_path, service)
+    monkeypatch.setattr("xferry.management.setup.SetupExecutor", lambda **kwargs: executor)
+    attempts = []
+
+    def install(version, **kwargs):
+        attempts.append(version)
+        if len(attempts) == 1:
+            return InstallResult(1, "runtime download failed")
+        _seed_release(layout, version, current=True)
+        return InstallResult(0, "installed")
+
+    monkeypatch.setattr("xferry.management.bootstrap.install_release", install)
+    assert app.setup(instance_id=item.id, dry_run=True).exit_code == 0
+    assert not attempts and not service.commands and not layout.unit_file.exists()
+    if state == "retained":
+        failed = app.setup(instance_id=item.id, version="0.5.0")
+        assert failed.exit_code == 1 and failed.message == "runtime download failed"
+        assert not service.commands and retained_state_path(layout).exists()
+
+    result = app.setup(instance_id=item.id, version="0.5.0")
+    assert result.exit_code == 0, result.message
+    assert result.credentials is None and service.active and service.enabled
+    assert layout.unit_file.is_file() and not retained_state_path(layout).exists()
+    assert {path: path.read_bytes() for path in original} == original
+    assert app.resolve(item.id) == item
+
+
+def test_native_setup_registers_only_after_successful_activation(tmp_path, monkeypatch):
+    from tests.test_management_setup import FakeRunner, _executor, _facts, _layout, _seed_release
+    from xferry.management.bootstrap import InstallResult
+    from xferry.management.model import PreflightFailure, SetupPreflight
+
+    layout = _layout(tmp_path)
+    runner = FakeRunner(fail_at="start")
+    app = ManagementApplication(runner=runner, layout=layout, effective_uid=lambda: 0)
+    executor = _executor(tmp_path, runner)
+    monkeypatch.setattr("xferry.management.setup.SetupExecutor", lambda **kwargs: executor)
+    monkeypatch.setattr("xferry.management.platform.detect_host_facts", lambda **kwargs: _facts())
+
+    def preflight(plan, runner, *, interactive):
+        missing = not layout.current_executable.exists()
+        failures = [PreflightFailure("executable-missing", "missing runtime")] if missing else []
+        if not plan.firewall_answer:
+            failures.append(PreflightFailure("firewall-consent-required", "needs consent"))
+        return SetupPreflight(not missing, (443, 80), (), True, tuple(failures))
+
+    def install(version, **kwargs):
+        _seed_release(layout, version, current=True)
+        return InstallResult(0, "installed")
+
+    monkeypatch.setattr("xferry.management.setup.default_setup_preflight", preflight)
+    monkeypatch.setattr("xferry.management.bootstrap.install_release", install)
+    options = {"version": "0.5.0", "domain": "files.example.com"}
+    blocked = app.setup(**options)
+    assert blocked.exit_code == 2 and blocked.details["firewall_consent_required"]
+    assert blocked.details["firewall_ports"] == [443, 80]
+    assert not runner.commands and not layout.release_root.exists()
+    failed = app.setup(**options, firewall=True)
+    assert failed.exit_code == 6 and failed.credentials is None
+    assert not app.instances() and not layout.auth_file.exists()
+
+    success = app.setup(**options, firewall=True)
+    assert success.exit_code == 0, success.message
+    item = app.resolve(success.details["instance_id"])
+    assert item.spec.files_dir == Path(success.details["files_dir"])
+    assert success.url == "https://files.example.com"
+    assert success.credentials.password not in json.dumps(success.to_json())
 
 
 def test_native_purge_retains_independently_changed_state_permissions(tmp_path):

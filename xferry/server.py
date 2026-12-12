@@ -16,6 +16,7 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -320,6 +321,7 @@ class XFerryServer(HandlerMixin):
             smuggle_temp=SmuggleTempCoordinator(
                 lock=self._smuggle_lock,
                 paths=self._temp_smuggle_files,
+                receipts=self.state.transfer / "artifacts",
             ),
         )
 
@@ -678,7 +680,7 @@ class XFerryServer(HandlerMixin):
 
     def _cleanup_old_smuggle_files(self) -> None:
         """Clean up stale SMUGGLE files from previous sessions."""
-        count = self.cleanup_smuggle_temp_artifacts(remove_all=True)
+        count = self._smuggle_store().recover_and_cleanup()
         if count > 0:
             logger.info(f"Cleaned up {count} stale SMUGGLE files")
 
@@ -1073,14 +1075,27 @@ class XFerryServer(HandlerMixin):
                     raise TimeoutError("stream response send deadline exceeded")
                 timeout = min(timeout, max(0.001, remaining))
             client_socket.settimeout(timeout)
+            response.committed = True
             client_socket.sendall(payload)
 
-        try:
-            previous_timeout = client_socket.gettimeout()
-        except AttributeError:
-            previous_timeout = None
-        try:
+        with ExitStack() as resources:
+            resources.callback(response.close_stream)
+            try:
+                previous_timeout = client_socket.gettimeout()
+            except AttributeError:
+                previous_timeout = None
+            if hasattr(client_socket, "settimeout"):
+                resources.callback(client_socket.settimeout, previous_timeout)
+
             if response.is_streaming:
+                if response.stream_path is not None:
+                    stream = resources.enter_context(response.stream_path.open("rb"))
+                    response.validate_stream(stream.fileno())
+                    chunks = iter(lambda: stream.read(65536), b"")
+                else:
+                    assert response.stream_iterator is not None
+                    chunks = response.stream_iterator
+                expected_content_length = int(response.headers["Content-Length"])
                 _bld_close: ResponseBuildArgs = {**_bld, "keep_alive": False}
                 bytes_sent = 0
                 header_bytes = response.build_headers(**_bld_close)
@@ -1092,15 +1107,7 @@ class XFerryServer(HandlerMixin):
                     logger.warning("Streamed response aborted before headers were sent")
                     return bytes_sent
                 bytes_sent = len(header_bytes)
-                if response.stream_path is not None:
-                    stream = response.stream_path.open("rb")
-                    chunks = iter(lambda: stream.read(65536), b"")
-                else:
-                    stream = None
-                    assert response.stream_iterator is not None
-                    chunks = response.stream_iterator
                 content_bytes_sent = 0
-                expected_content_length = int(response.headers["Content-Length"])
                 try:
                     while True:
                         try:
@@ -1137,26 +1144,11 @@ class XFerryServer(HandlerMixin):
                     self._record_response_stream_abort("iterator_error")
                     logger.warning("Iterator response aborted during transformation")
                     return bytes_sent
-                finally:
-                    if stream is not None:
-                        stream.close()
 
             response_bytes = response.build(**_bld)
+            response.committed = True
             client_socket.sendall(response_bytes)
             return len(response_bytes)
-        finally:
-            try:
-                client_socket.settimeout(previous_timeout)
-            except AttributeError:
-                pass
-            if response.stream_iterator is not None:
-                close_iterator = getattr(response.stream_iterator, "close", None)
-                if callable(close_iterator):
-                    close_iterator()
-                response.stream_iterator = None
-            if response.stream_cleanup is not None:
-                response.stream_cleanup()
-                response.stream_cleanup = None
 
     def _check_payload_size(self, request: HTTPRequest) -> HTTPResponse | None:
         """Reject requests whose Content-Length exceeds the configured cap."""

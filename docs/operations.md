@@ -68,6 +68,28 @@ declining cancels the operation. Noninteractive purge requires `--yes`, while
 The separate pipx/virtual-environment controller remains; remove a pipx-installed
 CLI with `pipx uninstall xferry` after uninstalling the deployment.
 
+### Reading results from scripts
+
+Use `xferry uninstall --instance ID --purge --dry-run --json` to review the
+selected deployment. Compare `plan.removes`, `plan.retains` and `plan.uncertain`.
+The last group includes resources whose disposition depends on later checks,
+such as a service account still needed by retained files. A preview neither
+grants approval nor reserves resources. If `details.code` is
+`removal_plan_changed`, review the new inventory. For `uninstall_blocked`,
+check ownership and run the suggested diagnostics before trying again.
+
+When a managed change is interrupted during application, exit code `130` and
+`details.code` of `operation_interrupted` mean that some effects may already
+have occurred. Follow `details.next_actions`. Inspect `xferry status --instance
+ID --json` and `xferry doctor --instance ID --json` before retrying. For a
+portable profile run `xferry config check --config FILE`. Canceling at a
+prompt before applying leaves the operation unstarted.
+
+For a release switch, compare the reported `before`, `target`, `active` and
+`rollback` fields in `details`. Restoration can be `not_needed`, `restored` or
+`incomplete`. Treat an unknown active version or incomplete restoration as
+requiring inspection. Progress messages alone never prove activation.
+
 ## Container lifecycle
 
 For a deployment created by `xferry setup --backend docker`, use the same lifecycle and
@@ -125,7 +147,8 @@ sharing outside this management model is an operator-owned workflow.
 new uploads share that folder. Hidden `.xferry-encrypted/` payloads are managed
 through the encrypted-transfer API, not ordinary file listing or clear-all.
 
-Private state holds `notes/`, `.xferry/encrypted-uploads/` sidecars and TLS state.
+Private state holds `notes/`, `.xferry/encrypted-uploads/` sidecars,
+`.xferry/artifacts/` ownership receipts and TLS state.
 It is selected automatically outside the public folder. Native installation
 keeps configuration in `/etc/xferry`, releases in `/opt/xferry`, and durable state
 in `/var/lib/xferry`. Docker keeps notes, encrypted sidecars and ACME state in
@@ -134,6 +157,17 @@ The operator INI does not invent a host `state_dir`. `xferry status --instance I
 --json` reports the actual backup volume in `details.state_storage.name`; config
 inspection displays `Docker volume NAME` and runtime root `/data`. See
 [Settings](settings.md#files-and-private-state) for platform defaults.
+
+At startup xferry removes leftover generated pages only when a private receipt
+matches the files directory, filename and file identity. Files from older
+versions, restored copies and replacements can lack a matching receipt. A
+warning gives the count without disclosing names. Review files named
+`smuggle_<16 lowercase hex digits>.<extension>` in the shared folder. Keep any
+file you cannot identify. Unverified files remain ordinary shared content,
+count toward general upload limits and do not consume the temporary quota.
+Explicit file deletion and clearing the shared folder still apply to them.
+Keep private state separate from the share and avoid concurrent external
+changes during cleanup.
 
 Back up configuration, protected auth files, files, private state and ACME
 material together. Restore these consistently before starting the server.

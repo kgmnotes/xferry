@@ -36,6 +36,7 @@ const uploadState = {
     customMime: '',
     previewSequence: 0,
     files: [],
+    activeBatch: null,
     renderFileListRAF: null,
     actionPhase: 'idle',
     routing: {
@@ -417,6 +418,7 @@ function compileBasicUploadRequest(state, file, bodyBytes = null, previewBytes =
 }
 
 function setUploadMethod(method, btn, options = {}) {
+    if (uploadState.activeBatch) return;
     const { focusButton = false } = options;
     if (
         typeof isServerMethodInGroup === 'function'
@@ -449,6 +451,7 @@ function setUploadMethod(method, btn, options = {}) {
 }
 
 function setUploadProfile(profile, btn, options = {}) {
+    if (uploadState.activeBatch) return;
     const { focusButton = false } = options;
     if (!basicUploadProfiles.includes(profile)) {
         return;
@@ -474,6 +477,7 @@ function setUploadProfile(profile, btn, options = {}) {
 }
 
 function setUploadTargetPath(targetPath, btn, options = {}) {
+    if (uploadState.activeBatch) return;
     const { focusButton = false } = options;
     if (!basicUploadTargetPaths.includes(targetPath)) {
         return;
@@ -499,6 +503,7 @@ function setUploadTargetPath(targetPath, btn, options = {}) {
 }
 
 function setUploadMimeMode(mode) {
+    if (uploadState.activeBatch) return;
     uploadState.mimeMode = uploadMimeModes.includes(mode) ? mode : 'auto';
     renderUploadMimeControls();
     refreshUploadRequestPreview();
@@ -638,6 +643,16 @@ function renderUploadRoutingGuard() {
     return { send: sendBlockedReason };
 }
 
+function uploadAction(pending, state = uploadState) {
+    if (uploadState.actionPhase !== 'idle') return { enabled: false, reason: 'busy' };
+    if (!getSupportedBasicUploadMethods().includes(state.method)) {
+        return { enabled: false, reason: 'unsupported_method' };
+    }
+    if (!getUploadMimeValidation(state).valid) return { enabled: false, reason: 'invalid_mime' };
+    if (!pending) return { enabled: false, reason: 'no_files' };
+    return { enabled: true };
+}
+
 function refreshUploadActionState() {
     const enabled = hasSupportedUploadMethod();
     const pendingCount = getUploadPendingFiles().length;
@@ -671,13 +686,7 @@ function refreshUploadActionState() {
         dropZone.setAttribute('tabindex', busy || !enabled ? '-1' : '0');
     }
     if (uploadBtn) {
-        uploadBtn.disabled = (
-            busy
-            || !mimeValidation.valid
-            || Boolean(routingBlocks.send)
-            || !enabled
-            || pendingCount === 0
-        );
+        uploadBtn.disabled = !uploadAction(pendingCount).enabled || Boolean(routingBlocks.send);
     }
 
 }
@@ -816,7 +825,7 @@ async function refreshUploadRequestPreviewBodySamples(sequence, signature) {
             return { fileData, request };
         }));
 
-        if (sequence !== uploadState.previewSequence || signature !== getUploadPendingSignature()) {
+        if (uploadState.activeBatch || sequence !== uploadState.previewSequence || signature !== getUploadPendingSignature()) {
             return;
         }
 
@@ -834,6 +843,7 @@ async function refreshUploadRequestPreviewBodySamples(sequence, signature) {
 }
 
 function refreshUploadRequestPreview() {
+    if (uploadState.activeBatch) return;
     const sequence = ++uploadState.previewSequence;
     const mimeValidation = renderUploadMimeControls();
     if (!refreshUploadLiveSummary(mimeValidation)) {
@@ -1081,7 +1091,7 @@ if (uploadProfileButtons.length > 0) {
 }
 
 function handleFiles(files) {
-    if (!hasSupportedUploadMethod()) {
+    if (uploadState.actionPhase !== 'idle' || !hasSupportedUploadMethod()) {
         return;
     }
     if (files?.length > 0) {
@@ -1175,6 +1185,7 @@ function renderFileList() {
             retry.type = 'button';
             retry.className = 'btn-info btn--sm';
             retry.dataset.uploadRetryIndex = String(index);
+            retry.disabled = uploadState.actionPhase !== 'idle';
             retry.title = t('queueRetryLabel');
             retry.setAttribute('aria-label', t('queueRetryLabel'));
             retry.textContent = t('httpErrorRetry');
@@ -1208,11 +1219,18 @@ function getStatusText(status) {
 }
 
 function removeFile(index) {
+    if (!['pending', 'error'].includes(uploadState.files[index]?.status)) return;
     const [fileData] = uploadState.files.splice(index, 1);
     if (fileData?.status === 'error') {
         invalidateBasicUploadError(fileData);
     }
-    if (fileData) {
+    if (uploadState.activeBatch) {
+        // A failed item already contributed to the processed count.
+        if (fileData.status === 'pending' || uploadState.actionPhase === 'checking') {
+            uploadState.activeBatch.delete(fileData);
+            setUploadStatus({ total: uploadState.activeBatch.size });
+        }
+    } else {
         resetUploadStatus();
     }
     renderFileList();
@@ -1461,25 +1479,51 @@ async function uploadFiles(fileDataList, options = {}) {
         retrying = false,
     } = options;
     const pendingFiles = Array.from(fileDataList || []).filter(Boolean);
-    const mimeValidation = getUploadMimeValidation(requestState);
-    if (
-        !hasSupportedUploadMethod()
-        || !mimeValidation.valid
-        || pendingFiles.length === 0
-        || uploadState.actionPhase !== 'idle'
-    ) {
+    if (!uploadAction(pendingFiles.length, requestState).enabled) {
         return false;
     }
 
-    const previewPlans = pendingFiles.map(fileData => (
-        compileBasicUploadRequest(requestState, fileData.file)
-    ));
+    // Pending rows stay removable. The loop observes deletions by object identity,
+    // even when another row has the same name or its list index changes.
+    const batch = new Set(pendingFiles);
+    uploadState.activeBatch = batch;
+    uploadState.previewSequence += 1;
+    let results;
+    try {
+        results = await sendBasicUploadBatch(batch, requestState);
+    } finally {
+        uploadState.activeBatch = null;
+        uploadState.actionPhase = 'idle';
+        renderFileList();
+        refreshUploadSelectionLocale();
+        refreshUploadLiveSummary();
+        refreshUploadMethodAvailability();
+    }
+    if (!results?.length) {
+        refreshUploadRequestPreview();
+        return results;
+    }
+    const lastFailedFile = [...batch].reverse().find(file => file.status === 'error' && file.errorDetails);
+    if (lastFailedFile) {
+        showBasicUploadError(lastFailedFile, origin);
+    } else if (retrying) {
+        httpErrors.close('uploadHttpErrorHost');
+    }
+    return results;
+}
+
+async function sendBasicUploadBatch(batch, requestState) {
     uploadState.actionPhase = 'checking';
     refreshUploadActionState();
-    if (!await ensureBasicUploadRoute(previewPlans)) {
-        uploadState.actionPhase = 'idle';
-        refreshUploadActionState();
+    const previewPlans = new Map(Array.from(batch, fileData => [
+        fileData, compileBasicUploadRequest(requestState, fileData.file),
+    ]));
+    if (!await ensureBasicUploadRoute([...previewPlans.values()])) {
         return false;
+    }
+    if (!batch.size) {
+        resetUploadStatus();
+        return [];
     }
 
     uploadState.actionPhase = 'sending';
@@ -1487,7 +1531,7 @@ async function uploadFiles(fileDataList, options = {}) {
     setUploadStatus({
         phase: 'sending',
         current: 0,
-        total: pendingFiles.length,
+        total: batch.size,
         successCount: 0,
         failCount: 0,
         blockedReason: '',
@@ -1495,9 +1539,9 @@ async function uploadFiles(fileDataList, options = {}) {
     });
     setExchangeInspector('upload', {
         phase: 'sending',
-        request: buildUploadRequestInspectorModel(pendingFiles.map((fileData, index) => ({
+        request: buildUploadRequestInspectorModel(Array.from(batch, fileData => ({
             fileData,
-            request: previewPlans[index].requestExchange,
+            request: previewPlans.get(fileData).requestExchange,
         }))),
         response: {
             phase: 'sending',
@@ -1510,13 +1554,11 @@ async function uploadFiles(fileDataList, options = {}) {
     const results = [];
     let lastRequestExchange = null;
     const exchangeEntries = [];
-    let routingBlocked = false;
-
-    for (const [index, fileData] of pendingFiles.entries()) {
+    for (const fileData of batch) {
         setUploadStatus({
             phase: 'sending',
-            current: index + 1,
-            total: pendingFiles.length,
+            current: results.length + 1,
+            total: batch.size,
         });
         fileData.status = 'uploading';
         fileData.progress = 0;
@@ -1541,7 +1583,6 @@ async function uploadFiles(fileDataList, options = {}) {
             if (transport.blockedReason) {
                 fileData.status = 'pending';
                 fileData.progress = 0;
-                routingBlocked = true;
                 announceBasicUploadRoutingBlock(transport.blockedReason);
                 renderFileList();
                 break;
@@ -1629,21 +1670,8 @@ async function uploadFiles(fileDataList, options = {}) {
 
     if (results.length > 0) {
         renderUploadCompletion(results, exchangeEntries, lastRequestExchange);
-    } else if (routingBlocked) {
-        refreshUploadRequestPreview();
     }
-    const lastFailedFile = pendingFiles.slice().reverse().find(fileData => fileData.status === 'error');
     uploadState.files = uploadState.files.filter(fileData => fileData.status !== 'success');
-    uploadState.actionPhase = 'idle';
-    renderFileList();
-    refreshUploadSelectionLocale();
-    refreshUploadLiveSummary();
-    refreshUploadActionState();
-    if (lastFailedFile) {
-        showBasicUploadError(lastFailedFile, origin);
-    } else if (retrying) {
-        httpErrors.close('uploadHttpErrorHost');
-    }
     return results;
 }
 
@@ -1722,6 +1750,15 @@ app.registerWorkflow('upload', {
         'handle-files': handleFiles,
         'refresh-methods': refreshUploadMethodAvailability,
     },
+    getStatus: () => ({
+        phases: { batch: uploadState.actionPhase, result: uploadState.status.phase },
+        actions: { send: uploadAction(getUploadPendingFiles().length) },
+        counts: {
+            files: uploadState.files.length,
+            pending: getUploadPendingFiles().length,
+            failed: uploadState.files.filter(file => file.status === 'error').length,
+        },
+    }),
     getState: () => ({
         method: uploadState.method,
         targetPath: uploadState.targetPath,

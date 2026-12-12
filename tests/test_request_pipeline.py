@@ -583,7 +583,7 @@ class TestRequestPipeline:
         assert server.dispatch_calls == []
         assert server.record_calls == [(400, len(sock.sent[0]), False)]
 
-    def test_auth_error_short_circuits_and_uses_keep_alive_headers(self) -> None:
+    def test_auth_error_short_circuits_and_advertises_connection_close(self) -> None:
         server = _PipelineServerStub()
         server.use_keep_alive = True
         server.remaining_requests = 4
@@ -603,8 +603,8 @@ class TestRequestPipeline:
         assert result is False
         assert len(sock.sent) == 1
         assert b"HTTP/1.1 401" in sock.sent[0]
-        assert b"Connection: keep-alive" in sock.sent[0]
-        assert b"Keep-Alive: timeout=15, max=4" in sock.sent[0]
+        assert b"Connection: close" in sock.sent[0]
+        assert b"Keep-Alive:" not in sock.sent[0]
         assert server.dispatch_calls == []
         assert server.record_calls == [(401, len(sock.sent[0]), False)]
 

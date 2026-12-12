@@ -61,7 +61,9 @@ def run(script: str) -> dict[str, object]:
         check=False,
     )
     assert completed.returncode == 0, completed.stderr
-    return json.loads(completed.stdout)
+    result = json.loads(completed.stdout)
+    assert isinstance(result, dict)
+    return result
 
 
 def test_retry_keeps_ciphertext_identical_and_journals_before_transmission() -> None:
@@ -507,6 +509,154 @@ loadWorkflow();
     assert observed["deletes"] == 1
     assert observed["journal"]["status"] == "pending-delete"  # type: ignore[index]
     assert observed["journal"]["id"] in observed["pending"]  # type: ignore[index,operator]
+
+
+def test_cancel_reconciles_a_completed_file_after_losing_the_final_ack() -> None:
+    observed = run(r"""
+let record,finalizing=false;
+const deletes=[];
+globalThis.fetch=async(url,options={})=>{
+  if(options.method==='DELETE'){
+    deletes.push(url);
+    return response({error:{message:'not found'}},404);
+  }
+  if(url.endsWith('/complete')){finalizing=true;return new Promise(()=>{});}
+  if(url.includes('/encrypted-files/'))
+    return response({encrypted_file:{...record,status:'complete'}});
+  record={id:url.split('/').pop(),...JSON.parse(options.body),status:'partial',received_chunks:[]};
+  return response({encrypted_upload:record});
+};
+loadWorkflow();
+(async()=>{
+  const workflow=workflows.get('encrypted-transfer');
+  const original=workflow.commands.start({file:file(7,0),password:'audit-only-test-password'});
+  await waitFor(()=>finalizing);
+  const results=await Promise.all([original,workflow.commands.cancel(),workflow.commands.cancel()]);
+  const snapshot=workflow.getStatus();
+  process.stdout.write(JSON.stringify({results,deletes,snapshot,
+    journal:await storage.persistence.getUpload(record.id),phase:workflow.getState().phase}));
+})().catch(error=>{console.error(error.stack);process.exitCode=1;});
+""")
+    assert isinstance(observed["results"], list)
+    original, first, second = observed["results"]
+    assert original == first == second
+    assert first["status"] == observed["phase"] == "complete"
+    assert observed["deletes"] == [f"/_xferry/encrypted-uploads/{first['id']}"]
+    assert observed["journal"] is None
+    assert observed["snapshot"]["counts"]["files"] == 1  # type: ignore[index]
+    assert observed["snapshot"]["counts"]["pendingDeletes"] == 0  # type: ignore[index]
+
+
+def test_unconfirmed_deletion_retains_journal_and_retries_beside_a_new_transfer() -> None:
+    observed = run(r"""
+let retry,record,sending=false,attempt=0,resolveRetry;
+window.addEventListener=(type,callback)=>{if(type==='online')retry=callback;};
+globalThis.fetch=async(url,options={})=>{
+  if(options.method==='DELETE'){
+    if(++attempt===1)return response({error:{message:'missing'}},404);
+    return new Promise(resolve=>{resolveRetry=resolve;});
+  }
+  if(url.includes('/encrypted-files/'))return response({error:{message:'unavailable'}},403);
+  if(url.includes('/chunks/')){sending=true;return new Promise(()=>{});}
+  record={id:url.split('/').pop(),...JSON.parse(options.body),status:'partial',received_chunks:[]};
+  return response({encrypted_upload:record});
+};
+loadWorkflow();
+(async()=>{
+  const workflow=workflows.get('encrypted-transfer');
+  const launch=()=>workflow.commands.start({file:file(7),password:'audit-only-test-password'});
+  const original=launch();
+  await waitFor(()=>sending);
+  const id=record.id;
+  await workflow.commands.pause();await original;
+  let error='';
+  try{await workflow.commands.cancel();}catch(e){error=e.message;}
+  const journal=await storage.persistence.getUpload(id);
+  const before=workflow.getStatus();
+  sending=false;
+  const next=launch();await waitFor(()=>sending);
+  retry();
+  await waitFor(()=>resolveRetry);
+  const during=workflow.getStatus();
+  resolveRetry(response({error:{message:'missing'}},404));
+  await waitFor(()=>workflow.getStatus().phases.deletion==='pending');
+  const after=workflow.getStatus();
+  await workflow.commands.pause();await next;
+  process.stdout.write(JSON.stringify({error,journal:journal.status,before,during,after,
+    paused:workflow.getStatus(),privateId:id,activeId:record.id}));
+})().catch(error=>{console.error(error.stack);process.exitCode=1;});
+""")
+    assert observed["error"] == "unavailable"
+    assert observed["journal"] == "pending-delete"
+    assert observed["before"]["phases"]["deletion"] == "pending"  # type: ignore[index]
+    assert observed["during"]["phases"]["deletion"] == "deleting"  # type: ignore[index]
+    assert observed["after"]["phases"]["deletion"] == "pending"  # type: ignore[index]
+    for key in ("during", "after"):
+        assert observed[key]["phases"]["transfer"] == "uploading"  # type: ignore[index]
+        assert observed[key]["actions"]["pause"] == {"enabled": True}  # type: ignore[index]
+        assert observed[key]["actions"]["start"] == {"enabled": False, "reason": "busy"}  # type: ignore[index]
+    paused = observed["paused"]
+    assert paused["actions"]["resume"] == {"enabled": True}  # type: ignore[index]
+    assert paused["counts"]["pendingDeletes"] == 1  # type: ignore[index]
+    for value in (observed["privateId"], observed["activeId"], "same.bin", "test-password"):
+        assert value not in json.dumps(paused)  # type: ignore[operator]
+
+
+def test_only_latest_list_request_can_apply_and_completed_files_win_over_partials() -> None:
+    observed = run(r"""
+const record={id:'0'.repeat(32),version:1,plaintext_size:0,chunk_size:8388608,
+  chunk_count:0,salt:Buffer.alloc(16).toString('base64url'),
+  nonce_prefix:Buffer.alloc(8).toString('base64url'),
+  encrypted_metadata:Buffer.alloc(16).toString('base64url'),status:'complete',received_chunks:[]};
+let stale;
+app.service('encrypted-transfer-network').requestJson=async url=>{
+  if(url.endsWith('/encrypted-uploads'))return {encrypted_uploads:[{...record,status:'partial'}]};
+  if(!stale)return new Promise(resolve=>{stale=resolve;});
+  return {encrypted_files:[record]};
+};
+loadWorkflow();
+(async()=>{
+  const workflow=workflows.get('encrypted-transfer');
+  const slow=workflow.commands.refresh();
+  const loading=workflow.getStatus().phases.lists;
+  await workflow.commands.refresh();
+  stale({encrypted_files:[]});await slow;
+  process.stdout.write(JSON.stringify({loading,snapshot:workflow.getStatus()}));
+})().catch(error=>{console.error(error.stack);process.exitCode=1;});
+""")
+    assert observed["loading"] == "loading"
+    assert observed["snapshot"]["phases"]["lists"] == "ready"  # type: ignore[index]
+    assert observed["snapshot"]["counts"]["partials"] == 0  # type: ignore[index]
+    assert observed["snapshot"]["counts"]["files"] == 1  # type: ignore[index]
+
+
+def test_queue_claims_the_preparing_entry_before_async_metadata_work() -> None:
+    observed = run(r"""
+const codec=app.service('encrypted-transfer-crypto');
+let release;
+codec.encryptMetadata=()=>new Promise(resolve=>{release=()=>resolve(new Uint8Array(16));});
+globalThis.fetch=async(url,options={})=>{
+  if(url.endsWith('/complete'))return response({encrypted_file:{status:'complete'}});
+  if(options.method==='PUT')return response({encrypted_upload:{id:url.split('/').pop()}});
+  return response({encrypted_uploads:[]});
+};
+loadWorkflow();
+(async()=>{
+  const workflow=workflows.get('encrypted-transfer');
+  const run=workflow.commands.enqueue({files:[file(7,0)],password:'audit-only-test-password'});
+  await waitFor(()=>release);
+  const snapshot=workflow.getStatus();
+  const {activeId}=workflow.getState();
+  let rejected=false;
+  try{workflow.commands['queue-remove']({id:activeId});}catch(error){rejected=true;}
+  release();
+  process.stdout.write(JSON.stringify({rejected,snapshot,result:await run}));
+})().catch(error=>{console.error(error.stack);process.exitCode=1;});
+""")
+    assert observed["rejected"] is True
+    assert observed["snapshot"]["counts"]["queued"] == 0  # type: ignore[index]
+    assert observed["snapshot"]["actions"]["queue-remove"]["enabled"] is False  # type: ignore[index]
+    assert observed["result"] == {"status": "complete"}
 
 
 def test_initial_create_outage_can_resume_without_reencrypting_metadata() -> None:

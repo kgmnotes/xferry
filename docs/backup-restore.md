@@ -22,6 +22,9 @@ not relabel their version file or combine recovery with an upgrade.
 The files folder includes hidden `.xferry-encrypted/` ciphertext. Private state
 includes `.xferry/encrypted-uploads/` journals and
 `.xferry/encrypted-storage-root`, as well as `notes/`. Preserve all of them.
+Keep `.xferry/artifacts/` with the private state if present. Restored copies of
+temporary pages can have new filesystem identities. If startup warns about
+unverified files, [review them manually](operations.md#data-layout).
 Include external files referenced by the configuration even when they are not
 below these default directories. Do not publish the backup directory through
 xferry: it contains credentials, private keys and private note metadata.

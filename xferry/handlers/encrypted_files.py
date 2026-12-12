@@ -232,10 +232,8 @@ class EncryptedFileHandlersMixin(BaseHandler):
         if request.method == "DELETE":
             if request.body:
                 return self._encrypted_invalid_field("body")
-            record = storage.get(file_id)
-            if record is None or record.status != "partial":
+            if not storage.delete(file_id, expected_status="partial"):
                 return self._encrypted_not_found()
-            storage.delete(file_id)
             return json_response(
                 {"deleted_encrypted_upload": {"id": file_id}},
                 no_store=True,
@@ -255,15 +253,16 @@ class EncryptedFileHandlersMixin(BaseHandler):
             return self._encrypted_method_not_allowed(request.method, ("GET", "DELETE"))
         if request.body:
             return self._encrypted_invalid_field("body")
-        record = storage.get(file_id)
-        if record is None or record.status != "complete":
-            return self._encrypted_not_found()
         if request.method == "GET":
+            record = storage.get(file_id)
+            if record is None or record.status != "complete":
+                return self._encrypted_not_found()
             return json_response(
                 {"encrypted_file": self._encrypted_record_payload(record)},
                 no_store=True,
             )
-        storage.delete(file_id)
+        if not storage.delete(file_id, expected_status="complete"):
+            return self._encrypted_not_found()
         return json_response(
             {"deleted_encrypted_file": {"id": file_id}},
             no_store=True,

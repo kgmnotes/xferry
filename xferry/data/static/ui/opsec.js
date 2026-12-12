@@ -156,6 +156,7 @@ const SIZE_LIMITS = Object.freeze({
 
 const opsecState = {
     file: null,
+    dispatchPhase: 'idle',
     previewSequence: 0,
     lastDispatchedPlanIdentity: null,
     previewPath: '',
@@ -1012,6 +1013,21 @@ function renderSizeInfo(plan) {
     opsecSizeWarning.hidden = false;
 }
 
+function advancedSendAction() {
+    if (opsecState.dispatchPhase !== 'idle') return { enabled: false, reason: 'busy' };
+    if (opsecState.previewPending) return { enabled: false, reason: 'preview_pending' };
+    if (!opsecState.file) return { enabled: false, reason: 'no_file' };
+    const session = advancedSession.getSnapshot();
+    if (!session.active || session.phase !== 'active') {
+        return { enabled: false, reason: 'session_inactive' };
+    }
+    return { enabled: true };
+}
+
+function syncAdvancedSendButton() {
+    if (opsecUploadBtn) opsecUploadBtn.disabled = !advancedSendAction().enabled;
+}
+
 function setAdvancedPreviewPending(pending) {
     opsecState.previewPending = Boolean(pending);
     if (opsecPreviewPending) {
@@ -1020,13 +1036,7 @@ function setAdvancedPreviewPending(pending) {
     if (opsecOutcomeSummary) {
         opsecOutcomeSummary.setAttribute('aria-busy', String(opsecState.previewPending));
     }
-    if (opsecUploadBtn) {
-        const session = advancedSession.getSnapshot();
-        opsecUploadBtn.disabled = opsecState.previewPending
-            || !opsecState.file
-            || session.active !== true
-            || session.phase !== 'active';
-    }
+    syncAdvancedSendButton();
 }
 
 function setInspectorError(message) {
@@ -1167,11 +1177,7 @@ function refreshOpsecControlState() {
     renderConstructorFeedback(normalized);
     syncConstructorControlVisibility(normalized);
     renderOutcomeFromPlan(opsecState.preview?.plan || { normalized });
-    if (opsecUploadBtn) {
-        opsecUploadBtn.disabled = !opsecState.file
-            || session.active !== true
-            || session.phase !== 'active';
-    }
+    syncAdvancedSendButton();
 }
 
 function setOpsecFile(file) {
@@ -1240,8 +1246,35 @@ function showAdvancedUploadError(plan, response, text, message, origin) {
         statusText: response?.statusText || message || t('error'),
         headers: copyAdvancedResponseHeaders(response?.headers),
         body: String(text || message || ''),
-        retry: () => sendAdvancedUploadPlan(retryPlan, origin || opsecUploadBtn),
+        retry: () => retryAdvancedUpload(retryPlan, origin || opsecUploadBtn),
     });
+}
+
+async function withAdvancedDispatch(operation) {
+    opsecState.dispatchPhase = 'checking';
+    syncAdvancedSendButton();
+    let success;
+    try {
+        success = await operation();
+    } finally {
+        opsecState.dispatchPhase = 'idle';
+        refreshOpsecControlState();
+    }
+    if (success) httpErrors.close('opsecHttpErrorHost');
+}
+
+function retryAdvancedUpload(plan, origin) {
+    const action = advancedSendAction();
+    if (!action.enabled) {
+        if (action.reason === 'session_inactive') {
+            setInspectorError(t('advancedSessionInactive'));
+            announceOpsecSessionGate('advancedSessionInactive');
+        } else if (action.reason === 'preview_pending') {
+            announceOpsecSessionGate('opsecPreviewChangedBlocked');
+        }
+        return;
+    }
+    return withAdvancedDispatch(() => sendAdvancedUploadPlan(plan, origin));
 }
 
 function getCanonicalAdvancedUpload(payload) {
@@ -1268,9 +1301,10 @@ function getCanonicalAdvancedUpload(payload) {
 }
 
 async function sendAdvancedUploadPlan(plan, origin = null) {
+    const sequence = opsecState.previewSequence;
     const sendingText = `${t('opsecUploading')} ${plan.method} [${plan.profileId}]`;
-    let closeErrorCardAfterRefresh = false;
-    if (opsecUploadBtn) opsecUploadBtn.disabled = true;
+    opsecState.dispatchPhase = 'sending';
+    syncAdvancedSendButton();
     announceLiveRegion('opsecResponseAreaLive', sendingText);
     setExchangeInspector('opsec', {
         phase: 'sending',
@@ -1320,12 +1354,13 @@ async function sendAdvancedUploadPlan(plan, origin = null) {
             responseExchange.body = createExchangeTextBody(text, {
                 contentType: 'application/json',
             });
-            setExchangeInspector('opsec', {
-                phase: 'complete',
-                request: plan.requestExchange,
-                response: responseExchange,
-            });
-            closeErrorCardAfterRefresh = true;
+            if (sequence === opsecState.previewSequence) {
+                setExchangeInspector('opsec', {
+                    phase: 'complete',
+                    request: plan.requestExchange,
+                    response: responseExchange,
+                });
+            }
             announceLiveRegion(
                 'opsecResponseAreaLive',
                 `${t('opsecSuccess')}: ${canonicalUpload.file.path}`
@@ -1341,17 +1376,20 @@ async function sendAdvancedUploadPlan(plan, origin = null) {
                 exportFilenameBase: 'xferry-opsec-response',
             });
             responseExchange.body = createExchangeTextBody(message);
-            setExchangeInspector('opsec', {
-                phase: 'error',
-                request: plan.requestExchange,
-                response: responseExchange,
-            });
+            if (sequence === opsecState.previewSequence) {
+                setExchangeInspector('opsec', {
+                    phase: 'error',
+                    request: plan.requestExchange,
+                    response: responseExchange,
+                });
+            }
             showAdvancedUploadError(plan, response, text, message, origin);
             announceLiveRegion('opsecResponseAreaLive', `${plan.method} ${t('error')}: ${message}`);
         }
+        return success;
     } catch (error) {
         const message = error?.message || String(error);
-        setInspectorError(message);
+        if (sequence === opsecState.previewSequence) setInspectorError(message);
         httpErrors.show({
             host: 'opsecHttpErrorHost',
             origin: origin || opsecUploadBtn,
@@ -1361,27 +1399,25 @@ async function sendAdvancedUploadPlan(plan, origin = null) {
             statusText: message,
             headers: {},
             body: message,
-            retry: () => sendAdvancedUploadPlan(createAdvancedRetryPlan(plan), origin || opsecUploadBtn),
+            retry: () => retryAdvancedUpload(createAdvancedRetryPlan(plan), origin || opsecUploadBtn),
         });
         announceLiveRegion('opsecResponseAreaLive', `${t('error')}: ${message}`);
-    } finally {
-        refreshOpsecControlState();
-        if (closeErrorCardAfterRefresh) {
-            httpErrors.close('opsecHttpErrorHost');
-        }
     }
 }
 
 async function opsecUpload() {
-    if (!opsecState.file) {
+    const action = advancedSendAction();
+    if (!action.enabled) {
+        if (action.reason === 'preview_pending') announceOpsecSessionGate('opsecPreviewChangedBlocked');
         return;
     }
-    if (opsecState.previewPending) {
-        announceOpsecSessionGate('opsecPreviewChangedBlocked');
-        return;
-    }
+    // Session checks publish state to subscribers, including the Send button.
+    // Hold the dispatch slot across every check, the request, and its cleanup.
+    return withAdvancedDispatch(() => dispatchAdvancedPreview(opsecState.previewSequence));
+}
+
+async function dispatchAdvancedPreview(sequence) {
     clearOpsecSessionGateMessage();
-    if (opsecUploadBtn) opsecUploadBtn.disabled = true;
 
     await advancedSession.current();
     try {
@@ -1398,6 +1434,10 @@ async function opsecUpload() {
         return;
     }
 
+    if (sequence !== opsecState.previewSequence || opsecState.previewPending) {
+        announceOpsecSessionGate('opsecPreviewChangedBlocked');
+        return;
+    }
     const raw = readAdvancedRequestState();
     const normalized = normalizeAdvancedRequestState(raw, freshSessionSnapshot);
     const fingerprint = advancedStateFingerprint(normalized, opsecState.file);
@@ -1427,15 +1467,17 @@ async function opsecUpload() {
 
     try {
         opsecState.lastDispatchedPlanIdentity = preview.sequence;
-        await sendAdvancedUploadPlan(plan, opsecUploadBtn);
+        return await sendAdvancedUploadPlan(plan, opsecUploadBtn);
     } finally {
-        resetOpsecPreviewPath();
-        opsecState.preview = null;
-        opsecState.previewSuppressed = true;
-        try {
-            refreshOpsecControlState();
-        } finally {
-            opsecState.previewSuppressed = false;
+        if (sequence === opsecState.previewSequence) {
+            resetOpsecPreviewPath();
+            opsecState.preview = null;
+            opsecState.previewSuppressed = true;
+            try {
+                refreshOpsecControlState();
+            } finally {
+                opsecState.previewSuppressed = false;
+            }
         }
     }
 }
@@ -1542,6 +1584,16 @@ app.registerWorkflow('advanced', {
         'refresh-controls': refreshOpsecControlState,
         'refresh-preview': refreshOpsecRequestPreview,
     },
+    getStatus: () => ({
+        phases: {
+            dispatch: opsecState.dispatchPhase,
+            session: advancedSession.getSnapshot().phase,
+            preview: opsecState.previewPending ? 'preparing' : !opsecState.preview ? 'empty'
+                : opsecState.preview.plan.valid ? 'ready' : 'invalid',
+        },
+        actions: { send: advancedSendAction() },
+        counts: {},
+    }),
     getState: () => ({
         fileSelected: Boolean(opsecState.file),
         previewSequence: opsecState.previewSequence,

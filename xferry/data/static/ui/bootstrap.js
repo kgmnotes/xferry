@@ -86,7 +86,12 @@
             throw new TypeError(`Workflow getState must be a function: ${name}`);
         }
 
+        if (definition.getStatus !== undefined && typeof definition.getStatus !== 'function') {
+            throw new TypeError(`Workflow getStatus must be a function: ${name}`);
+        }
+
         workflows.set(name, Object.freeze({
+            getStatus: definition.getStatus || (() => ({})),
             commands: Object.freeze({ ...commands }),
             getState: definition.getState || (() => ({})),
         }));
@@ -103,7 +108,7 @@
             throw new Error(`Workflow is not registered: ${name}`);
         }
         const command = workflow.commands[commandName];
-        if (typeof command !== 'function') {
+        if (!Object.hasOwn(workflow.commands, commandName) || typeof command !== 'function') {
             throw new Error(`Workflow command is not registered: ${name}.${commandName}`);
         }
         return command(...args);
@@ -119,6 +124,36 @@
             throw new TypeError(`Workflow state snapshot must be an object: ${name}`);
         }
         return Object.freeze({ ...snapshot });
+    }
+
+    // Status is deliberately independent of getState(), which can include user data.
+    function getWorkflowStatus(name) {
+        const workflow = workflows.get(name);
+        if (!workflow) {
+            throw new Error(`Workflow is not registered: ${name}`);
+        }
+        const status = workflow.getStatus();
+        assertApi('Workflow status', status);
+        const token = value => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(value);
+        function project(section, validate) {
+            const fields = status[section] === undefined ? {} : status[section];
+            assertApi('Workflow status ' + section, fields);
+            return Object.freeze(Object.fromEntries(Object.entries(fields).map(([key, value]) => {
+                if (!/^[a-z][a-zA-Z0-9_-]{0,63}$/.test(key) || !validate(key, value)) {
+                    throw new TypeError(`Invalid workflow status ${section} for ${name}`);
+                }
+                if (section !== 'actions') return [key, value];
+                const action = value.enabled ? { enabled: true } : { enabled: false, reason: value.reason };
+                return [key, Object.freeze(action)];
+            })));
+        }
+        return Object.freeze({
+            phases: project('phases', (_, value) => token(value)),
+            actions: project('actions', (key, value) =>
+                Object.hasOwn(workflow.commands, key) && value && typeof value.enabled === 'boolean'
+                    && (value.enabled || token(value.reason))),
+            counts: project('counts', (_, value) => Number.isSafeInteger(value) && value >= 0),
+        });
     }
 
     function on(eventName, listener) {
@@ -195,6 +230,7 @@
         hasWorkflow,
         invoke,
         getState,
+        getWorkflowStatus,
         on,
         emit,
         element,

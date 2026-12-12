@@ -54,6 +54,7 @@ def test_coordinator_wraps_existing_server_state_without_copying_it(tmp_path: Pa
     coordinator = SmuggleTempCoordinator(lock=lock, paths=registered_paths)
     artifact = tmp_path / "smuggle_0123456789abcdef.html"
 
+    artifact.touch()
     with coordinator.transaction() as registry:
         registry.add(artifact)
 
@@ -68,6 +69,7 @@ def test_coordinator_serializes_parallel_registry_updates(tmp_path: Path) -> Non
     paths = [tmp_path / f"smuggle_{index:016x}.html" for index in range(128)]
 
     def register(path: Path) -> None:
+        path.touch()
         with coordinator.transaction() as registry:
             registry.add(path)
 
@@ -200,7 +202,9 @@ def test_base_handler_fallback_reuses_legacy_stub_objects(tmp_path: Path) -> Non
 
     context = handler._get_handler_context()
     artifact = handler.upload_dir / "smuggle_0123456789abcdef.html"
-    handler._temp_smuggle_files.add(str(artifact))
+    artifact.touch()
+    with context.smuggle_temp.transaction() as registry:
+        registry.add(artifact)
 
     assert context.upload_dir is handler.upload_dir
     assert context.upload_storage is handler._get_upload_storage()

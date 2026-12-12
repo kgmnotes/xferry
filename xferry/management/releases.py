@@ -508,8 +508,18 @@ class ReleaseManager:
         try:
             self._require_supported_managed_installation()
             if dry_run:
-                target = self._select_rollback_target(requested)
-                return ReleaseResult(0, "rollback_dry_run", version=target[0], dry_run=True)
+                target_version, _, _ = self._select_rollback_target(requested)
+                current = self._current_supported_version()
+                return ReleaseResult(
+                    0,
+                    "rollback_dry_run",
+                    version=target_version,
+                    dry_run=True,
+                    before=current,
+                    target=target_version,
+                    active=current,
+                    rollback="not_needed",
+                )
             self._select_rollback_target(requested)
             with managed_mutation(
                 self.layout.lock_file,
@@ -535,6 +545,8 @@ class ReleaseManager:
         purge_data: bool,
         confirmed: bool,
         dry_run: bool,
+        *,
+        verify_ownership: Callable[[], None] | None = None,
     ) -> ReleaseResult:
         """Remove native runtime; shared application owns receipt-checked purge."""
         if purge_data:
@@ -557,6 +569,8 @@ class ReleaseManager:
             ):
                 self._require_supported_managed_installation()
                 self._validate_uninstall_paths(purge_data)
+                if verify_ownership is not None:
+                    verify_ownership()
                 runtime_present = self._managed_installation_present()
                 if (
                     runtime_present
@@ -582,6 +596,8 @@ class ReleaseManager:
                 # Revalidate after the external process boundary and before any
                 # unlink or recursive removal can observe changed ancestors.
                 self._validate_uninstall_paths(purge_data)
+                if verify_ownership is not None:
+                    verify_ownership()
                 if runtime_present and any(
                     path.exists()
                     for path in (
@@ -789,8 +805,17 @@ class ReleaseManager:
     def _rollback_locked(self, target: str) -> ReleaseResult:
         self._validate_release_layout()
         previous = self._current_supported_version()
+        completed = ReleaseResult(
+            0,
+            "rollback_complete",
+            version=target,
+            before=previous,
+            target=target,
+            active=target,
+            rollback="not_needed",
+        )
         if previous == target:
-            return ReleaseResult(0, "rollback_complete", version=target)
+            return completed
         service_state = self._service_state()
         if service_state is _ServiceState.PROBE_ERROR:
             raise _ReleaseFailure(1, "release_operation_failed")
@@ -834,13 +859,22 @@ class ReleaseManager:
                 previous_health=previous_health,
             )
             if failure is not None:
-                return ReleaseResult(failure.exit_code, failure.message, version=target)
+                return ReleaseResult(
+                    failure.exit_code,
+                    failure.message,
+                    version=target,
+                    before=previous,
+                    target=target,
+                    active=failure.active,
+                    rollback=failure.rollback,
+                    next_actions=failure.next_actions,
+                )
             transaction.commit()
             restored_metadata = False
         finally:
             restore_metadata()
         self._prune_verified(target, previous)
-        return ReleaseResult(0, "rollback_complete", version=target)
+        return completed
 
     def _activate(
         self,
@@ -877,6 +911,7 @@ class ReleaseManager:
         if not switched:
             try:
                 if self._current_version() == previous:
+                    failure.active = previous
                     return failure
             except (OSError, _ReleaseFailure):
                 pass

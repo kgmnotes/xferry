@@ -3010,6 +3010,10 @@ async function executeSmuggle(filePath, builderState, triggerEl = null, options 
 
 
 app.on(app.events.SERVER_METHODS_CHANGED, refreshSmuggleState);
+app.on(app.events.LOCALE_CHANGED, refreshSmuggleState);
+
+// Only events and commands may invalidate dialogs. Snapshot reads are passive.
+refreshSmuggleState();
 
 app.registerWorkflow('smuggle', {
     commands: {
@@ -3021,8 +3025,15 @@ app.registerWorkflow('smuggle', {
         'show-result': showSmuggleResultDialog,
         execute: executeSmuggle,
     },
-    getState: () => ({
-        ...refreshSmuggleState(),
+    getStatus: () => ({
+        phases: { capability: smuggleState.status },
+        actions: {
+            'show-dialog': smuggleState.enabled
+                ? { enabled: true }
+                : { enabled: false, reason: 'capability_' + smuggleState.status },
+        },
+        counts: {},
     }),
+    getState: () => ({ ...smuggleState }),
 });
 })(window.XferryApp);

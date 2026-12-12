@@ -676,6 +676,7 @@ SEMANTIC_REQUIREMENTS: tuple[SemanticRequirement, ...] = (
             (11, "ADR-011-controlled-distribution.md"),
             (12, "ADR-012-encrypted-streaming-transfers.md"),
             (13, "ADR-013-unified-deployment-and-capacity.md"),
+            (14, "ADR-014-workflow-state.md"),
         )
     ),
     SemanticRequirement(

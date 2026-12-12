@@ -755,7 +755,14 @@ def test_mocked_lifecycle_sequence_and_safe_receipts(
             assert "environment" not in kwargs
             assert argv[2:] == ("--to", "0.5.0", "--json")
             activate("0.5.0")
-            details.update(code="rollback_complete", version="0.5.0")
+            details.update(
+                code="rollback_complete",
+                version="0.5.0",
+                before="0.5.1",
+                target="0.5.0",
+                active="0.5.0",
+                rollback="not_needed",
+            )
             _write_manifest(paths, version, release_metadata=True)
         elif argv[1] == "uninstall":
             assert "environment" not in kwargs

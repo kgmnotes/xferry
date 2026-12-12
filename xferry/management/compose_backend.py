@@ -24,6 +24,7 @@ from .deployment import (
     Credentials,
     DeploymentSpec,
     ObservedState,
+    OperationPlan,
     OperationResult,
     OwnershipReceipt,
     load_manifest,
@@ -42,6 +43,14 @@ from .instances import (
 )
 from .ownership import grant_directory_access, restore_directory_access
 from .progress import ProgressObserver, emit_progress, progress_stage, run_stage, with_progress
+from .removal import (
+    RemovalPlanChanged,
+    check_reviewed_plan,
+    confirmation_required,
+    removal_blocked,
+    removal_plan,
+    removal_preview,
+)
 
 
 class _SnapshotFile(TypedDict):
@@ -650,6 +659,7 @@ class ComposeBackend:
         dry_run: bool = False,
         purge: bool = False,
         confirmed: bool = False,
+        reviewed_plan: OperationPlan | None = None,
         version: str | None = None,
         lines: int = 100,
         since: str | None = None,
@@ -658,9 +668,7 @@ class ComposeBackend:
         **_: object,
     ) -> OperationResult:
         if action == "uninstall" and purge and not dry_run and confirmed is not True:
-            return OperationResult(
-                2, "Purge requires confirmation; use --yes or confirm the prompt."
-            )
+            return confirmation_required()
         spec = self._validate(instance)
         state = self.observe(instance)
         if action == "status":
@@ -678,6 +686,12 @@ class ComposeBackend:
                     "build_id": spec.artifact.get("build_id"),
                 },
             )
+        if dry_run and action == "uninstall":
+            try:
+                self._ownership(spec)
+            except (OSError, ValueError):
+                return removal_blocked(spec, "Docker project ownership could not be verified.")
+            return removal_preview(self._removal_plan(instance, spec, purge), state)
         if dry_run and action not in {"update", "rollback"}:
             return OperationResult(0, f"Docker {action} validated; no changes made.", state=state)
         if action == "logs":
@@ -756,12 +770,16 @@ class ComposeBackend:
                 if result.returncode:
                     raise ValueError("Docker server could not be stopped")
             elif action == "uninstall":
+                if reviewed_plan is not None:
+                    check_reviewed_plan(self._removal_plan(instance, spec, purge), reviewed_plan)
                 args = [*self._prefix(instance), "down", "--remove-orphans"]
                 if purge:
                     args.append("--volumes")
                 if self.runner.run(args).returncode:
                     raise ValueError("Docker server could not be removed")
                 if purge:
+                    if self._validate(instance) != spec:
+                        raise RemovalPlanChanged
                     purge_result = self._purge(instance, spec)
         if purge_result is not None:
             lock = instance.config.with_name(f".{instance.config.name}.lock")
@@ -787,6 +805,19 @@ class ComposeBackend:
             }
             if action == "uninstall"
             else {},
+        )
+
+    def _removal_plan(self, instance: Instance, spec: DeploymentSpec, purge: bool) -> OperationPlan:
+        project = str(spec.backend_options["project"])
+        return removal_plan(
+            spec,
+            instance.manifest,
+            purge=purge,
+            runtime=(f"docker-project:{project}",),
+            private=(
+                "docker-volume:" + self.state_storage(spec)["name"],
+                f"docker-volume:{project}_xferry-secrets",
+            ),
         )
 
     def _purge(self, instance: Instance, spec: DeploymentSpec) -> OperationResult:
@@ -1003,12 +1034,28 @@ class ComposeBackend:
             compose = self._compose(candidate, profile)
             if restored_files and restored_files[output / "compose.yaml"] != compose:
                 raise ValueError("stable snapshot does not match this deployment")
+            before_version = spec.artifact.get("version")
+            target_version = artifact.get("version")
+            release_details = {
+                "before": before_version,
+                "target": target_version,
+                "version": target_version,
+                "dry_run": dry_run,
+                "rollback": "not_needed",
+                "next_actions": [],
+            }
             if dry_run:
                 return OperationResult(
                     0,
                     f"Docker {action} validated; no changes made.",
                     state=state,
-                    details={"dry_run": True, "channel": selected_channel, **artifact},
+                    details={
+                        "channel": selected_channel,
+                        **artifact,
+                        **release_details,
+                        "active": before_version,
+                        "code": f"{action}_dry_run",
+                    },
                 )
             before = {
                 path: path.read_bytes() if path.exists() else None
@@ -1058,5 +1105,17 @@ class ComposeBackend:
                         if restored
                         else "restoration incomplete; run xferry doctor."
                     ),
+                    details={
+                        **release_details,
+                        "code": f"{action}_failed" if restored else "restore_incomplete",
+                        "active": before_version if restored else None,
+                        "rollback": "restored" if restored else "incomplete",
+                        "next_actions": [f"xferry doctor --instance {instance.id}"],
+                    },
                 )
-        return OperationResult(0, f"Docker {action} completed.", state=self.observe(instance))
+        return OperationResult(
+            0,
+            f"Docker {action} completed.",
+            details={**release_details, "code": f"{action}_complete", "active": target_version},
+            state=self.observe(instance),
+        )

@@ -3,12 +3,14 @@ HTTP Response builder.
 """
 
 import json
+import os
 import re
 from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 
 from ..config import HTTP_STATUS_MESSAGES, __version__
+from ..file_identity import FileIdentity
 from .cors import (
     CORS_ALLOW_METHODS_HEADER,
     CORS_EXPOSE_HEADERS_HEADER,
@@ -23,6 +25,8 @@ class HTTPResponse:
 
     def __init__(self, status_code: int = 200):
         self.status_code = status_code
+        self.committed = False
+        self.stream_identity: FileIdentity | None = None
         self.headers: dict[str, str] = {}
         self.body: bytes = b""
         self.stream_path: Path | None = None
@@ -46,10 +50,8 @@ class HTTPResponse:
         """Set the response body."""
         if isinstance(body, str):
             body = body.encode("utf-8")
+        self.close_stream()
         self.body = body
-        self.stream_path = None
-        self.stream_iterator = None
-        self.stream_cleanup = None
         self.set_header("Content-Type", content_type)
         self.set_header("Content-Length", str(len(self.body)))
 
@@ -61,11 +63,13 @@ class HTTPResponse:
         stream_cleanup: Callable[[], None] | None = None,
     ) -> None:
         """Set a file for streaming response (no memory copy)."""
+        identity = FileIdentity.from_stat(file_path.stat())
+        self.close_stream()
+        self.stream_identity = identity
         self.stream_path = file_path
-        self.stream_iterator = None
         self.stream_cleanup = stream_cleanup
         self.body = b""
-        size = file_path.stat().st_size
+        size = self.stream_identity.size
         self.set_header("Content-Type", content_type)
         self.set_header("Content-Length", str(size))
 
@@ -84,12 +88,31 @@ class HTTPResponse:
             or content_length < 0
         ):
             raise ValueError("content_length must be a non-negative integer")
-        self.stream_path = None
+        self.close_stream()
         self.stream_iterator = iter(chunks)
         self.stream_cleanup = stream_cleanup
         self.body = b""
         self.set_header("Content-Type", content_type)
         self.set_header("Content-Length", str(content_length))
+
+    def validate_stream(self, descriptor: int) -> None:
+        """Reject replacements before writing the first response byte."""
+        if self.stream_identity != FileIdentity.from_stat(os.fstat(descriptor)):
+            raise OSError("Response file changed before transmission")
+
+    def close_stream(self) -> None:
+        """Detach ownership before callbacks, including when iterator close raises."""
+        self.stream_path = None
+        self.stream_identity = None
+        iterator, self.stream_iterator = self.stream_iterator, None
+        cleanup, self.stream_cleanup = self.stream_cleanup, None
+        try:
+            close = getattr(iterator, "close", None)
+            if callable(close):
+                close()
+        finally:
+            if cleanup is not None:
+                cleanup()
 
     @property
     def is_streaming(self) -> bool:

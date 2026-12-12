@@ -104,6 +104,7 @@ const requestState = {
         model: null,
     },
     busy: false,
+    activeDownloads: 0,
     batchRunning: false,
     batchPlanMethods: [],
     execution: {
@@ -345,15 +346,32 @@ function resolveStableRequestTriggerElement(element) {
     return null;
 }
 
+function requestSendAction() {
+    return requestState.busy || requestState.batchRunning
+        ? { enabled: false, reason: 'busy' } : { enabled: true };
+}
+
+function requestStopAction() {
+    if (!requestState.batchRunning) return { enabled: false, reason: 'no_batch' };
+    if (requestState.execution.stopRequested) return { enabled: false, reason: 'stopping' };
+    return { enabled: true };
+}
+
+function requestBatchAction() {
+    const sendAction = requestSendAction();
+    if (!sendAction.enabled) return sendAction;
+    return getRequestBatchPlan().length ? { enabled: true } : { enabled: false, reason: 'no_methods' };
+}
+
 function syncRequestControlState() {
-    const controlsDisabled = requestState.busy || requestState.batchRunning;
+    const controlsDisabled = !requestSendAction().enabled;
     requestMethodButtons.forEach(button => {
         const methodSupported = typeof isServerMethodSupported !== 'function'
             || isServerMethodSupported(button.dataset.requestMethod);
         button.disabled = controlsDisabled || !methodSupported;
     });
     if (requestRunAllBtnEl) {
-        requestRunAllBtnEl.disabled = controlsDisabled;
+        requestRunAllBtnEl.disabled = !requestBatchAction().enabled;
     }
     if (pathInputEl) {
         pathInputEl.disabled = requestState.batchRunning;
@@ -397,11 +415,11 @@ function getUnrunRequestBatchMethods() {
 function updateRequestBatchStopButtonState() {
     if (!requestBatchStopBtnEl) return;
     requestBatchStopBtnEl.hidden = !requestState.batchRunning;
-    requestBatchStopBtnEl.disabled = !requestState.batchRunning || requestState.execution.stopRequested;
+    requestBatchStopBtnEl.disabled = !requestStopAction().enabled;
 }
 
 function stopRequestBatch() {
-    if (!requestState.batchRunning || requestState.execution.stopRequested) return;
+    if (!requestStopAction().enabled) return;
     requestState.execution.stopRequested = true;
     requestState.execution.returnStopFocus = document.activeElement === requestBatchStopBtnEl;
     requestState.execution.phase = 'stopping';
@@ -2152,7 +2170,7 @@ function isRequestPanelSmuggleStateReady(state) {
 }
 
 async function sendRequest(method, triggerEl = null) {
-    if (requestState.busy || requestState.batchRunning) return;
+    if (!requestSendAction().enabled) return;
     return executeRequestScenario(method, triggerEl);
 }
 
@@ -2276,12 +2294,8 @@ async function executeRequestScenario(method, triggerEl = null) {
 }
 
 async function runAllRequestMethods() {
-    if (requestState.busy || requestState.batchRunning) return;
-
+    if (!requestBatchAction().enabled) return;
     const plan = getRequestBatchPlan();
-    if (plan.length === 0) {
-        return;
-    }
 
     openRequestBatchDetails();
     requestState.batchPlanMethods = plan.map(step => step.method);
@@ -2485,26 +2499,52 @@ async function downloadFile(path, triggerEl = null) {
 
     const startTime = Date.now();
     const fileName = path.split('/').pop() || 'download';
-    progressEl.innerHTML = `
+    // A request owns its row. Only the overlay is shared.
+    const row = document.createElement('div');
+    row.innerHTML = `
         <div class="download-progress-title">${t('downloadProgress')}: ${esc(fileName)}</div>
         <div class="progress-container">
             <div
                 class="progress-bar-fill"
-                id="dlProgressBar"
                 role="progressbar"
-                aria-label="${esc(t('downloadProgress'))}"
                 aria-valuemin="0"
                 aria-valuemax="100"
                 aria-valuenow="0"
             ></div>
         </div>
-        <div class="download-progress" id="dlProgressText" aria-hidden="true">0%</div>`;
+        <div class="download-progress" aria-hidden="true">0%</div>`;
+    if (!requestState.activeDownloads) progressEl.replaceChildren();
+    requestState.activeDownloads += 1;
+    progressEl.appendChild(row);
     progressEl.hidden = false;
 
-    const progressBarEl = document.getElementById('dlProgressBar');
-    const progressTextEl = document.getElementById('dlProgressText');
-    const progressTitleEl = progressEl.querySelector('.download-progress-title');
+    const progressBarEl = row.querySelector('.progress-bar-fill');
+    progressBarEl.setAttribute('aria-label', `${t('downloadProgress')}: ${fileName}`);
+    const progressTextEl = row.querySelector('.download-progress');
     let lastAnnouncedMilestone = 0;
+    let settled = false;
+
+    function syncProgressIds() {
+        // Preserve the existing single-download DOM contract on the newest row.
+        progressEl.querySelector('#dlProgressBar')?.removeAttribute('id');
+        progressEl.querySelector('#dlProgressText')?.removeAttribute('id');
+        const latest = progressEl.lastElementChild;
+        latest.querySelector('.progress-bar-fill').id = 'dlProgressBar';
+        latest.querySelector('.download-progress').id = 'dlProgressText';
+    }
+
+    function finishProgress() {
+        if (settled) return;
+        settled = true;
+        requestState.activeDownloads -= 1;
+        if (requestState.activeDownloads) {
+            row.remove();
+            syncProgressIds();
+        } else {
+            progressEl.hidden = true;
+        }
+    }
+    syncProgressIds();
 
     function setProgress(pct, text) {
         if (progressBarEl) {
@@ -2522,7 +2562,7 @@ async function downloadFile(path, triggerEl = null) {
     }
 
     function showDownloadError(details) {
-        if (progressEl) progressEl.hidden = true;
+        finishProgress();
         httpErrors.show({
             host: 'filesHttpErrorHost',
             origin: downloadOrigin,
@@ -2568,7 +2608,7 @@ async function downloadFile(path, triggerEl = null) {
     xhr.onload = async () => {
         if (xhr.status < 200 || xhr.status >= 300) {
             const headers = parseXhrResponseHeaders(xhr.getAllResponseHeaders());
-            const decoded = await decodeBoundedErrorBlob(xhr.response);
+            const decoded = await decodeBoundedErrorBlob(xhr.response).catch(() => ({ body: '' }));
             showDownloadError({
                 status: xhr.status,
                 statusText: xhr.statusText || t('error'),
@@ -2580,7 +2620,7 @@ async function downloadFile(path, triggerEl = null) {
         }
 
         setLiveStatus(`${t('downloadCompleted')}: ${fileName}`);
-        if (progressEl) progressEl.hidden = true;
+        finishProgress();
         const filename = resolveDownloadFilename(
             parseXhrResponseHeaders(xhr.getAllResponseHeaders()),
             path,
@@ -2604,7 +2644,13 @@ async function downloadFile(path, triggerEl = null) {
         showDownloadError({ statusText: t('timeoutError') });
     };
 
-    xhr.send();
+    xhr.onabort = finishProgress;
+    try {
+        xhr.send();
+    } catch (error) {
+        finishProgress();
+        throw error;
+    }
 }
 
 renderRequestPreview();
@@ -2644,6 +2690,7 @@ app.registerWorkflow('requests', {
     commands: {
         send: sendRequest,
         'run-all': runAllRequestMethods,
+        stop: stopRequestBatch,
         'download-file': downloadFile,
         'resolve-download-filename': resolveDownloadFilename,
         'record-batch-result': (method, path, response) => {
@@ -2655,6 +2702,26 @@ app.registerWorkflow('requests', {
         'render-preview': renderRequestPreview,
         'render-response': renderResponseView,
     },
+    getStatus: () => ({
+        phases: {
+            request: requestState.busy ? 'running' : 'idle',
+            execution: requestState.execution.phase,
+            matrix: requestState.batchRun.phase,
+            preview: requestState.preview.phase,
+            response: requestState.responseView.phase,
+        },
+        actions: {
+            send: requestSendAction(),
+            'run-all': requestBatchAction(),
+            stop: requestStopAction(),
+        },
+        counts: {
+            completed: requestState.execution.completed,
+            total: requestState.execution.total,
+            results: requestState.batchRun.results.length,
+            downloads: requestState.activeDownloads,
+        },
+    }),
     getState: () => ({
         previewMode: requestState.previewMode,
         previewPhase: requestState.preview.phase,

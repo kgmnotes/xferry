@@ -179,6 +179,11 @@ up to 2 seconds. Idle HTTP keep-alive expires after 5 seconds.
   response is built, except aggregate body-memory budget exhaustion, which
   returns a JSON `503`. Rejections are counted under `metrics.receive`.
 
+For file streams the server validates the open file before sending headers.
+After the first socket write begins, an error ends the connection. Clients
+must check the received length against `Content-Length` before accepting a
+download. A partial response cannot establish the outcome of a mutation.
+
 ### Trusted request admission
 
 After parsing and direct-peer attachment, but before keep-alive,
@@ -932,7 +937,11 @@ one chunk ciphertext plus tag, and supplies its 32-byte MAC as the single
 are idempotent. A different manifest for an existing ID or different bytes/MAC
 for an acknowledged chunk is a conflict. Completion succeeds only after every
 chunk is durably acknowledged and transitions `partial -> committing ->
-complete`.
+complete`. Reading or listing a committing upload can finish an interrupted
+commit. Each DELETE checks the requested state and removes its data under
+one lock. A partial-upload DELETE that loses a race with completion returns
+`404` and leaves the completed file intact. Check the completed-file endpoint
+before interpreting that response as cancellation.
 
 The browser stores the original encrypted manifest and a non-secret IndexedDB
 nonce journal. Before first encrypting each content chunk it durably commits
@@ -1198,8 +1207,10 @@ preloads, link scanners, or manual `HEAD` checks can therefore consume it before
 the intended user opens it. Regenerating creates another independent one-shot
 URL and does not invalidate any older URL that has not yet been consumed,
 expired, or pruned. The server also prunes retained temporary artifacts by age,
-count, and generated artifact bytes before admitting a new SMUGGLE artifact;
-leftover temporary artifacts are cleaned up when the server starts.
+count, and generated artifact bytes before admitting a new SMUGGLE artifact.
+Claims are exclusive and refer to the registered generation. Startup removes
+leftovers only when private ownership records match. Ambiguous matches are
+preserved as ordinary uploads and counted in an operator warning.
 
 SMUGGLE source files are capped before HTML generation. The effective cap is
 the lower of the SMUGGLE source cap (10 MiB by default) and the configured

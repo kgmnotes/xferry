@@ -2,11 +2,13 @@
 
 The HTTP handler deliberately does not know how temporary files are named or
 how retention is applied.  ``SmuggleArtifactStore`` owns that lifecycle and
-only ever touches files that match the server-generated artifact grammar.
+requires proof of ownership in addition to a matching filename.
 """
 
 from __future__ import annotations
 
+import logging
+import os
 import re
 import secrets
 import time
@@ -14,6 +16,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..file_identity import FileIdentity
 from ..metrics import MetricsCollector
 from .policy import (
     SMUGGLE_TEMP_EXTENSIONS,
@@ -27,6 +30,8 @@ from .policy import (
 if TYPE_CHECKING:  # pragma: no cover - imported only for static checking
     from ..handlers.context import SmuggleTempCoordinator, SmuggleTempRegistry
 
+
+logger = logging.getLogger("xferry")
 
 _TOKEN_RE = re.compile(rf"[0-9a-f]{{{SMUGGLE_TEMP_TOKEN_LENGTH}}}\Z", re.ASCII)
 _NAME_RE = re.compile(
@@ -87,16 +92,48 @@ class SmuggleArtifactStore:
                     token = secrets.token_hex(8)
                 path = self.directory / f"smuggle_{token}{safe_extension}"
                 try:
-                    with path.open("xb") as output:
-                        output.write(content)
-                    registry.add(path)
-                    return path
+                    output = path.open("xb")
                 except FileExistsError as exc:
                     last_error = exc
+                    continue
+                identity = None
+                try:
+                    with output:
+                        try:
+                            output.write(content)
+                            output.flush()
+                        finally:
+                            identity = FileIdentity.from_stat(os.fstat(output.fileno()))
+                    registry.register(path, identity)
+                    return path
                 except OSError:
-                    self._unlink_safe(path)
+                    # Never roll back a name that now points at somebody else's file.
+                    try:
+                        if identity == FileIdentity.from_stat(path.lstat()):
+                            path.unlink()
+                    except OSError:
+                        logger.warning("Could not roll back temporary artifact creation")
                     raise
         raise FileExistsError("Could not reserve a SMUGGLE temp file") from last_error
+
+    def recover_and_cleanup(self) -> int:
+        """On startup, warn once about potential legacy files and preserve them."""
+        ambiguous = 0
+        with self.coordinator.transaction() as registry:
+            for path in self.directory.iterdir():
+                if not self.is_artifact_path(path, directory=self.directory):
+                    continue
+                if path.is_symlink() or not path.is_file() or registry.contains(path):
+                    continue
+                if not registry.recover(path):
+                    ambiguous += 1
+            if ambiguous:
+                logger.warning(
+                    "Preserved %d possible temporary file(s) without verified ownership. "
+                    "Review matching files in the files folder before manual removal.",
+                    ambiguous,
+                )
+            return self._cleanup_locked(registry, remove_all=True)
 
     def cleanup(self, *, remove_all: bool = False) -> int:
         """Prune stale artifacts or remove all generated artifacts."""
@@ -127,18 +164,12 @@ class SmuggleArtifactStore:
 
     def claim(self, path: str | Path) -> bool:
         """Atomically reserve a registered artifact for one response stream."""
-        claim = getattr(self.coordinator, "_claim", None)
-        if callable(claim):
-            return bool(claim(path))
-        return self.coordinator.contains(path)
+        with self.coordinator.transaction() as registry:
+            return registry.claim(path) is not None
 
     def release(self, path: str | Path) -> None:
-        """Release a stream reservation and unregister the artifact."""
-        release = getattr(self.coordinator, "_release", None)
-        if callable(release):
-            release(path)
-        else:
-            self.coordinator.discard(path)
+        """Release a store reservation and unregister the artifact."""
+        self.coordinator.discard(path)
 
     def snapshot(self) -> frozenset[str]:
         """Return the registered path snapshot."""
@@ -207,25 +238,20 @@ class SmuggleArtifactStore:
     ) -> int:
         artifacts = self._artifacts_locked(registry)
         removed = 0
-        if remove_all:
-            for artifact in artifacts:
-                if registry.is_claimed(artifact.path):
-                    continue
-                if self._remove_locked(registry, artifact.path):
-                    removed += 1
-            return removed
-
         max_age = self.policy.max_age_seconds
-        if max_age is not None:
-            now = self._clock()
-            fresh: list[SmuggleTempArtifact] = []
-            for artifact in artifacts:
-                if now - artifact.mtime > max_age and not registry.is_claimed(artifact.path):
-                    if self._remove_locked(registry, artifact.path):
-                        removed += 1
-                else:
-                    fresh.append(artifact)
-            artifacts = fresh
+        now = self._clock()
+        fresh: list[SmuggleTempArtifact] = []
+        for artifact in artifacts:
+            expired = max_age is not None and now - artifact.mtime > max_age
+            if (
+                remove_all or expired or registry.cleanup_pending(artifact.path)
+            ) and registry.remove(artifact.path):
+                removed += 1
+            else:
+                fresh.append(artifact)
+        if remove_all:
+            return removed
+        artifacts = fresh
 
         artifacts.sort(key=lambda item: item.mtime)
         while artifacts and self._projection_exceeds(
@@ -244,7 +270,7 @@ class SmuggleArtifactStore:
             if evictable_index is None:
                 break
             oldest = artifacts.pop(evictable_index)
-            if self._remove_locked(registry, oldest.path):
+            if registry.remove(oldest.path):
                 removed += 1
         return removed
 
@@ -263,24 +289,15 @@ class SmuggleArtifactStore:
 
     def _artifacts_locked(self, registry: SmuggleTempRegistry) -> list[SmuggleTempArtifact]:
         artifacts: list[SmuggleTempArtifact] = []
-        try:
-            entries = tuple(self.directory.iterdir())
-        except OSError:
-            return artifacts
-        for path in entries:
-            if not self.is_artifact_path(path, directory=self.directory):
+        for key in registry.snapshot():
+            path = Path(key)
+            if not self.is_artifact_path(path, directory=self.directory) or not registry.contains(
+                path
+            ):
                 continue
             try:
-                # Never follow a symlink while discovering or deleting a
-                # generated file.  This is important when uploads/ is shared
-                # with user-controlled files.
-                if path.is_symlink() or not path.is_file():
-                    continue
-                resolved = path.resolve(strict=True)
-                resolved.relative_to(self.directory.resolve())
-                stat_result = path.stat()
-            except (OSError, ValueError):
-                registry.discard(path)
+                stat_result = path.lstat()
+            except OSError:
                 continue
             artifacts.append(
                 SmuggleTempArtifact(
@@ -290,29 +307,6 @@ class SmuggleArtifactStore:
                 )
             )
         return artifacts
-
-    def _remove_locked(self, registry: SmuggleTempRegistry, path: Path) -> bool:
-        if registry.is_claimed(path):
-            return False
-        if not self.is_artifact_path(path, directory=self.directory):
-            registry.discard(path)
-            return False
-        try:
-            if path.is_symlink() or not path.is_file():
-                registry.discard(path)
-                return False
-            path.unlink()
-        except OSError:
-            return False
-        registry.discard(path)
-        return True
-
-    def _unlink_safe(self, path: Path) -> None:
-        try:
-            if self.is_artifact_path(path, directory=self.directory) and not path.is_symlink():
-                path.unlink(missing_ok=True)
-        except OSError:
-            pass
 
     def _record_denial(self, reason: str) -> None:
         if self.metrics is not None:
