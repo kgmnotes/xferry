@@ -51,6 +51,8 @@ _MESSAGES: dict[str, dict[str, str]] = {
             "Instance: {instance}; backend: {backend}; state: {state}; health: {health}"
         ),
         "retained_text": "Retained: {path}",
+        "removes_text": "Will remove: {path}",
+        "uncertain_text": "Conditional cleanup: {path}",
         "service_status_text": (
             "Installation: {installation}; configuration: {config}; enabled: {enabled}; "
             "service: {service}; health: {health}"
@@ -101,6 +103,8 @@ _MESSAGES: dict[str, dict[str, str]] = {
             "Установка: {instance}; способ: {backend}; состояние: {state}; здоровье: {health}"
         ),
         "retained_text": "Сохранено: {path}",
+        "removes_text": "Будет удалено: {path}",
+        "uncertain_text": "Очистка после проверки: {path}",
         "service_status_text": (
             "Установка: {installation}; конфигурация: {config}; включена: {enabled}; "
             "служба: {service}; здоровье: {health}"
@@ -378,6 +382,7 @@ _MANAGED_TEXT["ru"]["check"].update(
         "state_dir": "Приватное состояние",
         "diff": "Изменения",
         "retained": "Сохранено",
+        "code": "Код",
     }
 )
 _MANAGED_TEXT["ru"]["status"].update(
@@ -393,6 +398,26 @@ _MANAGED_TEXT["ru"]["status"].update(
     }
 )
 _MANAGED_TEXT["ru"]["message"] = {
+    "Purge requires confirmation; use --yes or confirm the prompt.": (
+        "Для удаления данных подтвердите запрос или укажите --yes."
+    ),
+    "Removal preview. No changes made.": "План удаления. Изменения не внесены.",
+    "Docker project ownership could not be verified.": (
+        "Не удалось подтвердить принадлежность проекта Docker."
+    ),
+    "Native deployment ownership could not be verified.": (
+        "Не удалось подтвердить принадлежность файлов установки."
+    ),
+    "Systemd unit changed independently; retained for review.": (
+        "Файл службы systemd изменён вручную и сохранён для проверки."
+    ),
+    "Recheck ownership before removal.": "Перед удалением права на ресурсы проверяются повторно.",
+    "Operation interrupted. Check the current state before retrying.": (
+        "Операция прервана. Перед повтором проверьте текущее состояние."
+    ),
+    "Removal plan changed during review. Check the deployment before retrying.": (
+        "План удаления изменился. Перед повтором проверьте установку."
+    ),
     "unsupported_deployment_release": (
         f"Для управляемой установки нужен XFerry {MIN_DEPLOYMENT_RELEASE} или новее; "
         "старые выпуски используют несовместимый формат установки. Изменения не внесены."

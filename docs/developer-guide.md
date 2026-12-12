@@ -5,6 +5,10 @@ to the repository root. Start with [development setup](contributing.md#developme
 for the Python environment; [architecture](architecture.md) explains the runtime
 contracts, and [ADRs](ADR/README.md) record why those contracts were chosen.
 
+For work involving a queue, callback, lock, timer or persistent record, start
+with [state machines and recovery](state-machines.md). It maps each owner to
+its transition rules and focused regression tests.
+
 ## Repository map
 
 The application has two main parts: the HTTP server and the management layer

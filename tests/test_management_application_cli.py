@@ -39,6 +39,8 @@ class ApplicationProbe:
 
     def operate(self, action: str, instance: Instance, **options: object) -> OperationResult:
         self.calls.append((action, instance.id, options))
+        if action == "uninstall" and options.get("purge") and options.get("dry_run"):
+            return OperationResult(0, "preview", plan=OperationPlan("purge", instance.id))
         return OperationResult(0, f"{action} completed", state=self.observe(instance))
 
     def configure(self, instance: Instance, changes: dict[str, str], **options: object):
@@ -128,6 +130,8 @@ def real_app_probe(request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     def operate(action, instance, **options):
         calls.append((action, instance.id, options))
+        if action == "uninstall" and options.get("purge") and options.get("dry_run"):
+            return OperationResult(0, "preview", plan=OperationPlan("purge", instance.id))
         return OperationResult(0, "backend operation completed")
 
     # Only the backend boundary is replaced. Confirmation must be enforced by
@@ -176,6 +180,90 @@ def test_persistent_config_and_credentials_use_same_application(app_probe, capsy
     assert "samplePass234" not in captured.err
     assert captured.err == ""
     assert json.loads(captured.out)["exit_code"] == 0
+
+
+@pytest.mark.parametrize(
+    "method,arguments",
+    [
+        ("setup", ["setup", "--backend", "docker"]),
+        ("configure", ["config", "set", "max_size_mb=100"]),
+        ("credentials", ["credentials", "reset"]),
+        ("operate", ["update", "--to", __version__]),
+        ("operate", ["rollback"]),
+        ("operate", ["uninstall", "--purge", "--yes"]),
+        ("operate", ["restart"]),
+    ],
+)
+def test_interrupted_mutations_have_one_redacted_recovery_result(
+    app_probe, monkeypatch, capsys, method, arguments
+):
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt("private material")
+
+    monkeypatch.setattr(app_probe, method, interrupt)
+    identity = app_probe.deployments[0].id
+    assert cli.main([*arguments, "--instance", identity, "--lang", "ru", "--json"]) == 130
+    captured = capsys.readouterr()
+    assert captured.err == "" and "private material" not in captured.out
+    result = json.loads(captured.out)
+    assert result["exit_code"] == 130
+    assert result["state"] is None and result["plan"] is None
+    assert result["details"] == {
+        "code": "operation_interrupted",
+        "next_actions": [
+            f"xferry status --instance {identity}",
+            f"xferry doctor --instance {identity}",
+        ],
+    }
+
+
+def test_interrupted_portable_change_does_not_expose_inputs(
+    app_probe, monkeypatch, capsys, tmp_path
+):
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt("private material")
+
+    monkeypatch.setattr("xferry.management.configuration.reset_portable_password", interrupt)
+    path = tmp_path / "private-profile.ini"
+    assert cli.main(["credentials", "reset", "--config", str(path), "--json"]) == 130
+    out, err = capsys.readouterr()
+    assert err == "" and "private" not in out
+    assert json.loads(out)["details"]["next_actions"] == ["xferry config check --config FILE"]
+
+
+def test_interruption_before_confirmation_cancels_without_mutation(app_probe, monkeypatch):
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(wizard, "confirm", interrupt)
+    assert cli.main(["uninstall", "--purge"]) == 0
+    assert [options.get("dry_run") for _, _, options in app_probe.calls] == [True]
+
+
+def test_interrupting_plain_portable_review_is_cancellation(tmp_path, monkeypatch, capsys):
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    path = tmp_path / "draft.ini"
+    monkeypatch.setattr("builtins.input", lambda _: "9")
+    monkeypatch.setattr(wizard, "confirm", interrupt)
+    assert wizard.configure(path, "portable", "en", plain=True) == 0
+    assert not path.exists()
+    assert "Cancelled" in capsys.readouterr().out
+
+
+def test_interrupted_human_mutation_explains_recovery_in_selected_language(
+    app_probe, monkeypatch, capsys
+):
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(app_probe, "operate", interrupt)
+    assert cli.main(["--lang", "ru", "stop"]) == 130
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "Операция прервана" in err and "xferry doctor" in err
 
 
 @pytest.mark.parametrize(
@@ -299,7 +387,12 @@ def test_purge_confirmation_follows_displayed_plan(real_app_probe, monkeypatch):
 
     monkeypatch.setattr("builtins.input", answer)
     assert cli.main(["uninstall", "--instance", selected.id, "--purge"]) == 0
-    assert calls[-1][2] == {"purge": True, "confirmed": True, "dry_run": False}
+    assert calls[-1][2] == {
+        "purge": True,
+        "confirmed": True,
+        "dry_run": False,
+        "reviewed_plan": OperationPlan("purge", selected.id),
+    }
 
 
 def test_interactive_purge_decline_dispatches_only_preview(real_app_probe, monkeypatch):

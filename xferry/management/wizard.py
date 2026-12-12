@@ -12,8 +12,10 @@ from typing import TYPE_CHECKING
 from xferry.settings import SettingsError
 
 if TYPE_CHECKING:
+    from .deployment import StateName
     from .instances import Instance
 
+from .channels import normalize_channel
 from .configuration import (
     change_configuration,
     default_files_dir,
@@ -23,6 +25,36 @@ from .configuration import (
     resolve_with_origins,
     state_for_config,
 )
+
+_PRIMARY_ACTIONS: dict[StateName, tuple[str, str, str]] = {
+    "absent": ("setup", "Set up a server", "Установить сервер"),
+    "running": ("config", "Manage running server", "Настроить работающий сервер"),
+    "stopped": ("start", "Start installed server", "Запустить установленный сервер"),
+    "incomplete": ("setup", "Recover incomplete setup", "Восстановить незавершённую установку"),
+    "retained": ("setup", "Reinstall using retained data", "Переустановить с сохранёнными данными"),
+    "broken": ("doctor", "Diagnose installation", "Диагностика установки"),
+}
+
+
+def primary_label(state: StateName, language: str) -> str:
+    _, english, russian = _PRIMARY_ACTIONS[state]
+    return _text(language, english, russian)
+
+
+def primary_command(state: StateName, selected: Instance | None) -> list[str]:
+    """Keep recovery on the selected backend and release channel in both menus."""
+    action = _PRIMARY_ACTIONS[state][0]
+    if selected is None:
+        if state != "absent":
+            raise ValueError("choose an installation first")
+        return [action]
+    command = [action]
+    if state in {"incomplete", "retained"}:
+        command.extend(("--backend", selected.backend))
+        channel = normalize_channel(selected.spec.artifact.get("channel", "stable"))
+        if channel == "testing":
+            command.extend(("--channel", channel))
+    return [*command, "--instance", selected.id]
 
 
 def _text(language: str, english: str, russian: str) -> str:
@@ -113,20 +145,12 @@ def menu(language: str, dispatch: Callable[[list[str]], int], *, plain: bool = F
 
         return enhanced_menu(language, dispatch, ui=ui)
     from .application import default_application
-    from .instances import discover_instances, foreground_config
+    from .instances import discover_instances, foreground_config, select_instance
 
     found = discover_instances()
     selected = found[0] if len(found) == 1 else None
-    state = default_application().observe(selected).state if selected else "absent"
-    labels = {
-        "absent": ("Set up a server", "Установить сервер"),
-        "running": ("Manage running server", "Настроить работающий сервер"),
-        "stopped": ("Start installed server", "Запустить установленный сервер"),
-        "incomplete": ("Recover incomplete setup", "Восстановить незавершённую установку"),
-        "retained": ("Reinstall using retained data", "Переустановить с сохранёнными данными"),
-        "broken": ("Diagnose installation", "Диагностика установки"),
-    }
-    first = _text(language, *labels[state])
+    state: StateName = default_application().observe(selected).state if selected else "absent"
+    first = primary_label(state, language)
     if len(found) > 1:
         first = _text(language, "Manage installed server", "Управлять установленным сервером")
     print(_text(language, "XFerry: server on this host", "XFerry: сервер на этой машине"))
@@ -145,21 +169,16 @@ def menu(language: str, dispatch: Callable[[list[str]], int], *, plain: bool = F
             return 0
         if choice == "1":
             if len(found) > 1:
-                return dispatch(["status"])
-            if state == "running":
-                return dispatch(["config", *selection])
-            if state == "stopped":
-                return dispatch(["start", *selection])
-            if state == "broken":
-                return dispatch(["doctor", *selection])
-            if state in {"incomplete", "retained"}:
-                assert selected is not None
-                return dispatch(["setup", "--backend", selected.backend, *selection])
+                selected = select_instance(interactive=True, language=language)
+                state = default_application().observe(selected).state
+            command = primary_command(state, selected)
+            if selected is not None:
+                return dispatch(command)
             print(_text(language, "1. Linux service\n2. Docker", "1. Служба Linux\n2. Docker"))
             mode = prompt(_text(language, "Run as", "Способ запуска"), "1")
             if mode not in {"1", "2"}:
                 raise SettingsError("choose 1 or 2")
-            return dispatch(["setup", "--backend", "docker" if mode == "2" else "native"])
+            return dispatch([*command, "--backend", "docker" if mode == "2" else "native"])
         if choice == "2":
             saved = foreground_config()
             return dispatch(["run", *(["--config", str(saved)] if saved.is_file() else [])])
@@ -352,6 +371,12 @@ def configure(
         }
     last_valid = edit_ini(text, changes)
     applying = False
+
+    def confirm_portable(diff: str) -> bool:
+        nonlocal applying
+        applying = confirm(language, diff, plain=plain)
+        return applying
+
     try:
         while True:
             environment = dict(os.environ) if target == "portable" else {}
@@ -520,13 +545,11 @@ def configure(
                         language=language,
                     )
                 try:
-                    applying = True
                     result = change_configuration(
                         path,
                         changes,
                         target=target,
-                        apply=target == "managed",
-                        confirm=lambda diff: confirm(language, diff, plain=plain),
+                        confirm=confirm_portable,
                     )
                 except SettingsError as error:
                     applying = False

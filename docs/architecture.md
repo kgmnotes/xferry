@@ -6,6 +6,10 @@ xferry is a synchronous Python HTTP server with a bundled no-build web UI. The
 See the [developer guide](developer-guide.md) for the repository map, startup
 entry points and source locations behind the request path below.
 
+The [state machine map](state-machines.md) describes the browser, server,
+storage and deployment owners. [ADR-014](ADR/ADR-014-workflow-state.md)
+explains how they expose safe observations and handle late events.
+
 ## Request path
 
 1. The accept loop admits a TCP connection and applies TLS when configured.
@@ -14,7 +18,10 @@ entry points and source locations behind the request path below.
    limits, and WebSocket upgrade checks.
 4. The handler registry selects a core or explicitly registered plugin method.
 5. The handler uses scoped storage and metrics services.
-6. The pipeline records metrics and writes the response.
+6. For file responses, the server opens and verifies the file before writing
+   headers. The first attempted socket write commits the response. An error
+   after that point closes the connection without sending a second status.
+   Stream cleanup runs even on failure.
 
 HTTP keep-alive processes pipelined requests in order. Each connection retains
 at most one read chunk of bytes beyond the current request, and every following

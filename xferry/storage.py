@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import secrets
 import shutil
@@ -16,6 +17,14 @@ from pathlib import Path
 from .metrics import MetricsCollector
 
 _UPLOAD_TEMP_PREFIX = ".upload-tmp-"
+
+
+def _cleanup_upload_temp(path: Path) -> None:
+    """Cleanup cannot undo a successful link or replace the original write error."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logging.getLogger("xferry").warning("Could not remove a temporary upload file")
 
 
 def _format_bytes(size: int) -> str:
@@ -229,7 +238,7 @@ class UploadStorageService:
             if not reservation_released:
                 self._release(size)
             if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
+                _cleanup_upload_temp(temp_path)
 
     @contextmanager
     def mutation(self) -> Iterator[None]:
@@ -321,14 +330,17 @@ class UploadStorageService:
         last_error: FileExistsError | None = None
         for _attempt in range(64):
             temp_path = directory / f"{_UPLOAD_TEMP_PREFIX}{secrets.token_hex(16)}.tmp"
+            created = False
             try:
                 with temp_path.open("xb") as output_file:
+                    created = True
                     output_file.write(data)
                 return temp_path
             except FileExistsError as exc:
                 last_error = exc
             except OSError as exc:
-                temp_path.unlink(missing_ok=True)
+                if created:
+                    _cleanup_upload_temp(temp_path)
                 if exc.errno in {errno.ENOSPC, errno.EDQUOT}:
                     if self._metrics is not None:
                         self._metrics.record_quota_denial("uploads", "disk_full")

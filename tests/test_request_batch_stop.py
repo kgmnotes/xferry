@@ -73,6 +73,7 @@ function load(name) {
 }
 for (const name of [
     'normalizeRequestPath', 'setRequestPathValue', 'setRequestButtonsBusy',
+    'requestSendAction', 'requestStopAction', 'requestBatchAction',
     'setRequestBatchBusy', 'openRequestBatchDetails', 'getRequestBatchExecution',
     'getUnrunRequestBatchMethods', 'updateRequestBatchStopButtonState', 'stopRequestBatch',
     'executeRequestBatch', 'getRequestBatchPlan', 'countRequestBatchResults',

@@ -39,6 +39,10 @@
     let filesRenderKey = '';
     let queueRun = null;
     const deletionTasks = new Map();
+    let foregroundDelete = null;
+    let listRequest = null;
+    let cacheVersion = 0;
+    let selectionVersion = 0;
     const capabilityKeys = Object.freeze([
         'browser_decryption',
         'chunk_size',
@@ -53,6 +57,7 @@
         capabilityStatus: 'pending',
         capability: null,
         phase: 'idle',
+        listPhase: 'idle',
         activeSession: null,
         partialUploads: [],
         encryptedFiles: [],
@@ -73,6 +78,54 @@
         queuePreparing: false,
         storage: null,
     };
+
+    // Durable deletion retries can run alongside a foreground transfer. They
+    // own neither its controls nor its error or progress output.
+    function transferStatus() {
+        const { activeSession: session, phase, pendingDeletes, capability } = transferState;
+        const blocked = !transferState.enabled ? 'unavailable' : session ? 'busy' : '';
+        const active = session && !session.finishing && !['pausing', 'canceling'].includes(phase);
+        const paused = active && ['paused', 'error'].includes(phase);
+        const canPause = active && !paused && (session.kind === 'download' ||
+            (session.kind === 'upload' && session.manifest.encryptedMetadata));
+        const remote = transferState.partialUploads.some(item => !pendingDeletes.has(item.id));
+        const queued = transferState.queue.filter(item => item.status === 'queued').length;
+        const unlocked = transferState.unlockedFiles.size;
+        const cached = transferState.cacheFiles.length;
+        const action = reason => reason ? { enabled: false, reason } : { enabled: true };
+        const download = blocked || (!unlocked && 'locked');
+        const cache = (session && 'busy') || (!cached && 'empty_cache');
+        return {
+            phases: {
+                capability: transferState.capabilityStatus,
+                transfer: phase,
+                lists: transferState.listPhase,
+                deletion: deletionTasks.size ? 'deleting' : pendingDeletes.size ? 'pending' : 'idle',
+            },
+            actions: {
+                start: action(blocked),
+                enqueue: action(blocked || (queueRun && 'busy')),
+                'queue-remove': action(transferState.queuePreparing ? 'busy' : !queued && 'empty_queue'),
+                pause: action(!session ? 'inactive' : !canPause && 'not_pausable'),
+                resume: action(!transferState.enabled ? 'unavailable' :
+                    session ? !paused && 'not_paused' : !remote && 'no_partial'),
+                cancel: action(!session ? 'inactive' : !active && 'busy'),
+                'cancel-remote': action(blocked || (!remote && !pendingDeletes.size && 'no_partial')),
+                refresh: action(blocked),
+                unlock: action(blocked || (!transferState.encryptedFiles.length && 'no_files')),
+                'download-client': action(download || (!capability?.browser_decryption && 'unsupported')),
+                'download-server': action(download || (!capability?.server_decryption && 'unsupported')),
+                'clear-download-cache': action(cache),
+                'show-cached-download': action(cache),
+            },
+            counts: {
+                queued, unlocked, cached,
+                pendingDeletes: pendingDeletes.size,
+                partials: transferState.partialUploads.length,
+                files: transferState.encryptedFiles.length,
+            },
+        };
+    }
 
     function hasExactKeys(value, expectedKeys) {
         return Object.keys(value).sort().join(',') === [...expectedKeys].sort().join(',');
@@ -332,6 +385,7 @@
 
     function renderTransferState() {
         const phase = transferState.phase;
+        const { actions } = transferStatus();
         const busy = Boolean(transferState.activeSession) && !['paused', 'error'].includes(phase);
         if (panel) {
             panel.setAttribute('aria-busy', String(busy));
@@ -340,8 +394,7 @@
             }
         }
         if (startButton) {
-            startButton.disabled =
-                busy || Boolean(transferState.activeSession) || !transferState.enabled;
+            startButton.disabled = !actions.enqueue.enabled;
         }
         const limit = transferState.storage?.max_plaintext_size ??
             transferState.capability?.max_plaintext_size;
@@ -365,32 +418,21 @@
         }
         if (selectionError && startButton) startButton.disabled = true;
         if (pauseButton) {
-            pauseButton.disabled =
-                transferState.queuePreparing ||
-                ![
-                    'uploading',
-                    'preparing',
-                    'verifying',
-                    'downloading',
-                    'saving',
-                    'waiting-network',
-                ].includes(phase) ||
-                transferState.activeSession?.kind === 'server-download';
+            pauseButton.disabled = !actions.pause.enabled;
             pauseButton.hidden =
                 !transferState.activeSession || ['paused', 'error'].includes(phase);
         }
         if (resumeButton) {
-            resumeButton.disabled =
-                !['paused', 'error'].includes(phase) || !transferState.activeSession;
+            resumeButton.disabled = !transferState.activeSession || !actions.resume.enabled;
             resumeButton.hidden =
                 !transferState.activeSession || !['paused', 'error'].includes(phase);
         }
         if (cancelButton) {
-            cancelButton.disabled = !transferState.activeSession;
+            cancelButton.disabled = !actions.cancel.enabled;
             cancelButton.hidden = !transferState.activeSession;
         }
         if (refreshButton) {
-            refreshButton.disabled = Boolean(transferState.activeSession) || !transferState.enabled;
+            refreshButton.disabled = !actions.refresh.enabled;
         }
         if (progressElement) {
             const total = transferState.bytesTotal;
@@ -565,6 +607,7 @@
                     complete: 'encryptedStatusComplete',
                     error: 'encryptedStatusError',
                     canceled: 'encryptedStatusCanceled',
+                    'pending-delete': 'encryptedStatusPendingDelete',
                 };
                 row.status.textContent = core
                     .t(states[record.status] || 'encryptedQueueWaiting')
@@ -586,7 +629,7 @@
                     );
                     row.actions.appendChild(row.remove);
                 }
-                row.remove.hidden = !['queued', 'preparing'].includes(record.status);
+                row.remove.hidden = record.status !== 'queued';
                 row.remove.disabled = transferState.queuePreparing;
                 row.remove.textContent = core.t('encryptedUploadCancel');
             },
@@ -610,6 +653,7 @@
             transferState.capabilityStatus = result.status;
             transferState.capability = result.capability;
         }
+        if (!transferState.enabled) invalidateLists();
         renderCapabilityState();
         if (!wasEnabled && transferState.enabled && refreshButton) {
             void refreshFromUi();
@@ -643,7 +687,7 @@
         return {
             signal: session?.controller?.signal,
             onWait() {
-                if (!session?.stopIntent && session === transferState.activeSession) {
+                if (session && !session.stopIntent && session === transferState.activeSession) {
                     transferState.phase = 'waiting-network';
                     renderTransferState();
                 }
@@ -812,6 +856,7 @@
     }
 
     function updateUploadProgress(session) {
+        if (session !== transferState.activeSession || session.stopIntent) return;
         transferState.progressReceived = session.receivedIndexes.size;
         transferState.bytesDone =
             [...session.receivedIndexes].reduce(
@@ -823,7 +868,7 @@
                     ),
                 0,
             ) + [...session.inFlight.values()].reduce((sum, value) => sum + value, 0);
-        if (!session.stopIntent) transferState.phase = 'uploading';
+        transferState.phase = 'uploading';
         if (session.queueEntry) {
             session.queueEntry.bytesDone = transferState.bytesDone;
             session.queueEntry.status = 'uploading';
@@ -851,6 +896,8 @@
     }
 
     function beginProgress(session, direction = 'upload') {
+        invalidateLists();
+        foregroundDelete = null;
         transferState.activeSession = session;
         transferState.direction = direction;
         transferState.phase = 'preparing';
@@ -870,6 +917,7 @@
                 if (prepare) await prepare();
                 prepared = true;
                 session.controller.signal.throwIfAborted();
+                renderTransferState();
                 await persistProgress(session);
                 if (!session.remoteExists) {
                     await createRemoteUpload(session);
@@ -882,7 +930,14 @@
                     renderTransferState();
                     await completeRemoteUpload(session);
                 }
-                await deleteProgress(session.manifest.fileId);
+                session.finishing = true;
+                renderTransferState();
+                try {
+                    await deleteProgress(session.manifest.fileId);
+                } catch (error) {
+                    // The remote commit already succeeded. Never re-send its bytes.
+                    notifyBackgroundError(error);
+                }
                 releaseSessionKeys(session);
                 if (session.queueEntry) {
                     session.queueEntry.status = 'complete';
@@ -898,15 +953,14 @@
                 session.inFlight.clear();
                 session.journalWrite = null;
                 if (session.stopIntent) {
-                    transferState.phase = session.stopIntent === 'pause' ? 'paused' : 'canceling';
-                    if (session.manifest.encryptedMetadata)
+                    if (prepared && session.manifest.encryptedMetadata)
                         await persistProgress(
                             session,
                             session.stopIntent === 'cancel' ? 'pending-delete' : 'paused',
                         );
-                    if (session.queueEntry)
-                        session.queueEntry.status =
-                            session.stopIntent === 'pause' ? 'paused' : 'canceled';
+                    transferState.phase = session.stopIntent === 'pause' ? 'paused' : 'canceling';
+                    if (session.queueEntry && session.stopIntent === 'pause')
+                        session.queueEntry.status = 'paused';
                     renderTransferState();
                     return {
                         id: session.manifest.fileId,
@@ -926,8 +980,16 @@
         });
         // withLock can reject before invoking the body (another tab/unsupported).
         try {
-            return await session.run;
+            const result = await session.run;
+            return session.cancelTask || result;
         } catch (error) {
+            if (transferState.activeSession !== session) throw error;
+            if (session.stopIntent === 'pause') {
+                session.journalWrite = null;
+                transferState.phase = 'error';
+                transferState.lastError = transferErrorMessage(error);
+                renderTransferState();
+            }
             if (error?.code === 'busy' || error?.code === 'unsupported') {
                 releaseSessionKeys(session);
                 transferState.activeSession = null;
@@ -1066,10 +1128,11 @@
 
     function driveQueue() {
         if (queueRun) return queueRun;
-        queueRun = (async () => {
+        const task = (async () => {
             for (const entry of transferState.queue) {
                 if (entry.status !== 'queued') continue;
                 const session = newSession(entry.file, entry.manifest);
+                entry.status = 'preparing';
                 session.queueEntry = entry;
                 beginProgress(session);
                 const result = await runUpload(session, async () => {
@@ -1091,29 +1154,16 @@
             }
             return { status: 'complete' };
         })().finally(() => {
-            queueRun = null;
+            if (queueRun === task) queueRun = null;
+            renderTransferState();
         });
+        queueRun = task;
         return queueRun;
     }
 
     async function pauseUpload() {
         const session = transferState.activeSession;
-        if (session?.kind === 'server-download' || session?.kind === 'queue-preparing')
-            return false;
-        if (
-            !session ||
-            ![
-                'preparing',
-                'uploading',
-                'verifying',
-                'downloading',
-                'saving',
-                'finalizing',
-                'waiting-network',
-            ].includes(transferState.phase)
-        ) {
-            return false;
-        }
+        if (!transferStatus().actions.pause.enabled) return false;
         session.stopIntent = 'pause';
         transferState.phase = 'pausing';
         session.controller?.abort();
@@ -1190,21 +1240,50 @@
         transferState.unlockedFiles.clear();
     }
 
+    function invalidateLists() {
+        selectionVersion += 1;
+        listRequest?.abort();
+        listRequest = null;
+        transferState.listPhase = 'idle';
+    }
+
+    function currentLists() {
+        return {
+            partialUploads: [...transferState.partialUploads],
+            encryptedFiles: [...transferState.encryptedFiles],
+        };
+    }
+
     async function refreshEncryptedLists() {
         if (transferState.activeSession)
             throw new Error('Wait for the active transfer before refreshing files');
         if (!transferState.enabled) {
             return { partialUploads: [], encryptedFiles: [] };
         }
-        const [uploadPayload, filePayload] = await Promise.all([
-            requestJson('/_xferry/encrypted-uploads'),
-            requestJson('/_xferry/encrypted-files'),
-        ]);
-        if (transferState.activeSession)
-            return {
-                partialUploads: [...transferState.partialUploads],
-                encryptedFiles: [...transferState.encryptedFiles],
-            };
+        invalidateLists();
+        const request = new AbortController();
+        listRequest = request;
+        transferState.listPhase = 'loading';
+        try {
+            const [uploadPayload, filePayload] = await Promise.all([
+                requestJson('/_xferry/encrypted-uploads', { signal: request.signal }),
+                requestJson('/_xferry/encrypted-files', { signal: request.signal }),
+            ]);
+            if (request !== listRequest) return currentLists();
+            applyLists(uploadPayload, filePayload);
+            transferState.listPhase = 'ready';
+            return currentLists();
+        } catch (error) {
+            if (request !== listRequest) return currentLists();
+            request.abort();
+            transferState.listPhase = 'error';
+            throw error;
+        } finally {
+            if (request === listRequest) listRequest = null;
+        }
+    }
+
+    function applyLists(uploadPayload, filePayload) {
         if (
             !Array.isArray(uploadPayload?.encrypted_uploads) ||
             !Array.isArray(filePayload?.encrypted_files)
@@ -1215,16 +1294,16 @@
         filePayload.encrypted_files.forEach((record) => manifestFromRecord(record, 'complete'));
         applyStorageSnapshot(uploadPayload.storage);
         clearUnlockedFiles();
-        transferState.partialUploads = [...uploadPayload.encrypted_uploads];
+        // A commit may have happened between the two collection snapshots.
+        const completed = new Set(filePayload.encrypted_files.map(record => record.id));
+        transferState.partialUploads = uploadPayload.encrypted_uploads.filter(
+            record => !completed.has(record.id),
+        );
         transferState.encryptedFiles = [...filePayload.encrypted_files];
         if (Number.isSafeInteger(uploadPayload.incomplete_ttl_seconds)) {
             transferState.incompleteTtlSeconds = uploadPayload.incomplete_ttl_seconds;
         }
         renderTransferState();
-        return {
-            partialUploads: [...transferState.partialUploads],
-            encryptedFiles: [...transferState.encryptedFiles],
-        };
     }
 
     async function unlockEncryptedFile(options = {}) {
@@ -1236,20 +1315,25 @@
             throw new Error('Encrypted file was not found');
         }
         const { manifest } = manifestFromRecord(record, 'complete');
+        invalidateLists();
+        const selection = selectionVersion;
         const keys = await cryptoCodec.deriveKeys(options.password, manifest.salt, manifest.fileId);
         keys.resumeKey?.fill?.(0);
-        const metadata = await cryptoCodec.decryptMetadata(
-            manifest.encryptedMetadata,
-            keys.contentKey,
-            manifest,
-        );
-        if (!metadata) {
+        let metadata;
+        try {
+            metadata = await cryptoCodec.decryptMetadata(
+                manifest.encryptedMetadata,
+                keys.contentKey,
+                manifest,
+            );
+            if (selection !== selectionVersion) {
+                keys.contentKey?.fill?.(0);
+                return false;
+            }
+            if (!metadata) throw new Error('Password did not unlock this encrypted file');
+        } catch (error) {
             keys.contentKey?.fill?.(0);
-            throw new Error('Password did not unlock this encrypted file');
-        }
-        if (transferState.activeSession) {
-            keys.contentKey?.fill?.(0);
-            throw new Error('Wait for the active transfer before unlocking another file');
+            throw error;
         }
         const previous = transferState.unlockedFiles.get(fileId);
         previous?.contentKey?.fill?.(0);
@@ -1354,6 +1438,7 @@
                                 length + 16,
                                 networkContext(session, {
                                     onProgress({ loaded }) {
+                                        if (session !== transferState.activeSession || session.stopIntent) return;
                                         transferState.phase = 'downloading';
                                         transferState.bytesDone = Math.min(
                                             entry.manifest.plaintextSize,
@@ -1394,6 +1479,7 @@
                 }
                 session.controller.signal.throwIfAborted();
                 transferState.phase = 'finalizing';
+                session.finishing = true;
                 renderTransferState();
                 await writable.close();
                 writable = null;
@@ -1411,8 +1497,8 @@
                 transferState.unlockedFiles.delete(fileId);
                 transferState.activeSession = null;
                 transferState.phase = 'complete';
-                await refreshCache();
                 renderTransferState();
+                await refreshCache().catch(notifyBackgroundError);
                 return { id: fileId, status: 'downloaded' };
             } catch (error) {
                 await abortWritable(writable, error);
@@ -1445,6 +1531,7 @@
         try {
             return await session.run;
         } catch (error) {
+            if (transferState.activeSession !== session) throw error;
             transferState.phase = 'error';
             transferState.lastError = error.message;
             transferState.activeSession = null;
@@ -1454,7 +1541,9 @@
     }
 
     async function refreshCache() {
+        const version = ++cacheVersion;
         const stats = await persistence.cacheStats();
+        if (version !== cacheVersion) return stats;
         transferState.cacheBytes = stats.bytes;
         transferState.cacheFiles = stats.files;
         renderCache();
@@ -1513,7 +1602,10 @@
 
     async function showCachedDownload(fileId) {
         if (transferState.activeSession) throw new Error('Wait for the active transfer');
+        invalidateLists();
+        const selection = selectionVersion;
         const cached = await persistence.getDownload(fileId);
+        if (selection !== selectionVersion) return;
         if (!cached) throw new Error('Cached download manifest is unavailable');
         if (!transferState.encryptedFiles.some((record) => record.id === fileId)) {
             transferState.encryptedFiles.push({
@@ -1571,7 +1663,7 @@
     function retryPendingDeletes() {
         if (!transferState.enabled) return;
         for (const id of transferState.pendingDeletes)
-            void deleteRemoteUpload(id).catch(reportUiError);
+            void deleteRemoteUpload(id).catch(notifyBackgroundError);
     }
 
     async function streamResponseToWritable(response, writable, session) {
@@ -1601,6 +1693,10 @@
                     renderTransferState();
                 }
             }
+            session.controller.signal.throwIfAborted();
+            session.finishing = true;
+            transferState.phase = 'finalizing';
+            renderTransferState();
             await writable.close();
         } catch (error) {
             try {
@@ -1705,7 +1801,8 @@
         try {
             return await session.run;
         } finally {
-            transferState.activeSession = null;
+            if (transferState.activeSession === session && !session.stopIntent)
+                transferState.activeSession = null;
             renderTransferState();
         }
     }
@@ -1742,6 +1839,8 @@
         const file = options?.file;
         const initial = manifestFromRecord(options?.record);
         const manifest = initial.manifest;
+        if (transferState.pendingDeletes.has(manifest.fileId))
+            throw new Error('This encrypted upload is pending deletion');
         if (!file || file.size !== manifest.plaintextSize) {
             throw new Error('Selected file does not match encrypted upload');
         }
@@ -1912,7 +2011,7 @@
     async function resumeUpload(options = null) {
         if (options?.record) return resumeRemoteUpload(options);
         const session = transferState.activeSession;
-        if (!session || !['paused', 'error'].includes(transferState.phase)) {
+        if (!session || !transferStatus().actions.resume.enabled) {
             throw new Error('There is no paused encrypted upload');
         }
         if (session.kind === 'download') {
@@ -1928,7 +2027,9 @@
         session.stopIntent = '';
         session.controller = new AbortController();
         session.inFlight.clear();
+        transferState.phase = 'verifying';
         transferState.lastError = '';
+        renderTransferState();
         const result = await runUpload(session, () => reconcileUpload(session));
         if (result.status === 'complete' && session.queueEntry) return driveQueue();
         return result;
@@ -1936,14 +2037,33 @@
 
     async function cancelUpload() {
         const session = transferState.activeSession;
-        if (!session) return false;
+        if (session?.cancelTask) return session.cancelTask;
+        if (!transferStatus().actions.cancel.enabled) return false;
+        session.cancelTask = cancelSession(session).catch(error => {
+            if (transferState.activeSession === session) {
+                // Intent was not persisted. A retry must take the lock again.
+                session.cancelTask = null;
+                session.stopIntent = '';
+                transferState.phase = 'error';
+                transferState.lastError = transferErrorMessage(error);
+                if (session.queueEntry) session.queueEntry.status = 'error';
+                renderTransferState();
+            }
+            throw error;
+        });
+        return session.cancelTask;
+    }
+
+    async function cancelSession(session) {
         const fileId = session.manifest.fileId;
         session.stopIntent = 'cancel';
         session.controller.abort();
+        transferState.lastError = '';
         transferState.phase = 'canceling';
         renderTransferState();
-        await session.run?.catch(() => {});
+        const outcome = await session.run?.catch(() => {});
         if (session.kind === 'queue-preparing') return { status: 'canceled' };
+        if (transferState.activeSession !== session) return outcome || false;
         if (session.kind === 'server-download') {
             transferState.unlockedFiles.get(fileId)?.contentKey?.fill?.(0);
             transferState.unlockedFiles.delete(fileId);
@@ -1959,8 +2079,8 @@
             releaseSessionKeys(session);
             transferState.activeSession = null;
             transferState.phase = 'canceled';
-            await refreshCache();
             renderTransferState();
+            await refreshCache().catch(notifyBackgroundError);
             return { id: fileId, status: 'canceled' };
         }
         for (const entry of transferState.queue) {
@@ -1973,6 +2093,7 @@
         }
         if (!session.manifest.encryptedMetadata) {
             releaseSessionKeys(session);
+            if (session.queueEntry) session.queueEntry.status = 'canceled';
             transferState.activeSession = null;
             transferState.phase = 'canceled';
             renderTransferState();
@@ -1982,6 +2103,9 @@
         // journal again; a different tab may have attempted additional nonces.
         await persistence.withLock(fileId, async () => {
             const journal = await persistence.getUpload(fileId);
+            if (journal && !sameManifest(journal.manifest, createManifestPayload(session.manifest)))
+                throw new Error('Server manifest does not match resume journal');
+            if (journal?.status === 'pending-delete') return;
             await persistence.saveUpload({
                 ...(journal?.schemaVersion === 2
                     ? journal
@@ -1998,10 +2122,13 @@
         });
         releaseSessionKeys(session);
         if (session.queueEntry) {
-            session.queueEntry.status = 'canceled';
+            session.queueEntry.status = 'pending-delete';
             session.queueEntry.file = null;
+            queueRun = null;
         }
         transferState.activeSession = null;
+        foregroundDelete = fileId;
+        transferState.phase = 'pending-delete';
         if (!transferState.partialUploads.some((record) => record.id === fileId)) {
             transferState.partialUploads.push({
                 id: fileId,
@@ -2025,23 +2152,67 @@
 
     async function performRemoteDelete(fileId) {
         transferState.pendingDeletes.add(fileId);
-        transferState.phase = 'pending-delete';
         renderTransferState();
-        try {
-            await persistence.withLock(fileId, () =>
-                requestJson(`/_xferry/encrypted-uploads/${fileId}`, { method: 'DELETE' }),
-            );
-        } catch (error) {
-            if (error?.status !== 404) throw error;
-        }
-        await deleteProgress(fileId);
+        const completed = await persistence.withLock(fileId, async () => {
+            const journal = await persistence.getUpload(fileId);
+            // Another tab might have settled the intent since restoration.
+            if (!journal) return null;
+            if (journal.status !== 'pending-delete')
+                throw new Error('Encrypted upload is no longer pending deletion');
+            const record = await cancelPartial(fileId, journal);
+            await deleteProgress(fileId);
+            return record;
+        });
+        // An older list may still contain this partial. Refresh that request
+        // without invalidating an unrelated foreground unlock or transfer.
+        if (listRequest) void refreshEncryptedLists().catch(notifyBackgroundError);
         transferState.pendingDeletes.delete(fileId);
         transferState.partialUploads = transferState.partialUploads.filter(
             (record) => record.id !== fileId,
         );
-        if (!transferState.activeSession) transferState.phase = 'canceled';
+        if (completed && !transferState.encryptedFiles.some(item => item.id === fileId))
+            transferState.encryptedFiles.push(completed);
+        const status = completed ? 'complete' : 'canceled';
+        const entry = transferState.queue.find(item => item.id === fileId);
+        if (entry) {
+            entry.status = status;
+            if (completed) entry.bytesDone = entry.size;
+        }
+        if (foregroundDelete === fileId) {
+            foregroundDelete = null;
+            transferState.phase = status;
+            if (completed) transferState.bytesDone = transferState.bytesTotal;
+        }
         renderTransferState();
-        return { id: fileId, status: 'canceled' };
+        return { id: fileId, status };
+    }
+
+    async function cancelPartial(fileId, journal) {
+        try {
+            const result = await requestJson(
+                `/_xferry/encrypted-uploads/${fileId}`, { method: 'DELETE' },
+            );
+            if (result?.deleted_encrypted_upload?.id !== fileId)
+                throw new Error('Encrypted upload deletion response is invalid');
+            return null;
+        } catch (error) {
+            if (error?.status !== 404) throw error;
+        }
+
+        // Completion may have won while cancellation was in flight. Never
+        // delete from the completed namespace or discard an ambiguous journal.
+        let result;
+        try {
+            result = await requestJson(`/_xferry/encrypted-files/${fileId}`);
+        } catch (error) {
+            if (error?.status === 404) return null;
+            throw error;
+        }
+        const record = result?.encrypted_file;
+        const { manifest } = manifestFromRecord(record, 'complete');
+        if (manifest.fileId !== fileId || !sameManifest(journal.manifest, record))
+            throw new Error('Completed file does not match upload journal');
+        return record;
     }
 
     async function cancelRemoteUpload(options = {}) {
@@ -2049,15 +2220,17 @@
         if (!/^[0-9a-f]{32}$/.test(fileId)) {
             throw new TypeError('Encrypted upload id is invalid');
         }
-        if (transferState.activeSession?.manifest.fileId === fileId) {
+        const active = transferState.activeSession;
+        if (active?.kind === 'upload' && active.manifest.fileId === fileId)
             return cancelUpload();
-        }
-        if (!transferState.partialUploads.some((record) => record.id === fileId)) {
-            throw new Error('Encrypted upload was not found');
-        }
+        requireNoActiveUpload();
+        if (transferState.pendingDeletes.has(fileId)) return deleteRemoteUpload(fileId);
+        const record = transferState.partialUploads.find((item) => item.id === fileId);
+        if (!record) throw new Error('Encrypted upload was not found');
         await persistence.withLock(fileId, async () => {
             const journal = await persistence.getUpload(fileId);
-            const record = transferState.partialUploads.find((item) => item.id === fileId);
+            if (journal && !sameManifest(journal.manifest, record))
+                throw new Error('Server manifest does not match resume journal');
             await persistence.saveUpload({
                 ...(journal?.schemaVersion === 2
                     ? journal
@@ -2078,14 +2251,18 @@
         return deleteRemoteUpload(fileId);
     }
 
+    function notifyBackgroundError(error) {
+        notifications.show({
+            id: 'encrypted-transfer-background',
+            tone: 'error',
+            message: transferErrorMessage(error),
+            timeoutMs: 5000,
+        });
+    }
+
     function reportUiError(error) {
-        if (transferState.activeSession && !['error', 'paused'].includes(transferState.phase)) {
-            notifications.show({
-                id: 'encrypted-transfer-action',
-                tone: 'error',
-                message: transferErrorMessage(error),
-                timeoutMs: 5000,
-            });
+        if (transferState.activeSession || foregroundDelete) {
+            notifyBackgroundError(error);
             return;
         }
         transferState.phase = 'error';
@@ -2100,13 +2277,12 @@
     }
 
     async function refreshFromUi() {
-        transferState.lastError = '';
         try {
             await refreshEncryptedLists();
             await refreshCache();
             retryPendingDeletes();
         } catch (error) {
-            reportUiError(error);
+            notifyBackgroundError(error);
         }
     }
 
@@ -2118,6 +2294,7 @@
     }
 
     function hideUnlockForm() {
+        selectionVersion += 1;
         transferState.selectedUnlockId = '';
         if (unlockPasswordInput) unlockPasswordInput.value = '';
         renderTransferState();
@@ -2162,6 +2339,7 @@
             .catch(reportUiError);
     });
     cancelButton?.addEventListener('click', () => {
+        const session = transferState.activeSession;
         void (async () => {
             const confirmed = await dialogs.confirm({
                 title: core.t('encryptedCancelConfirmTitle'),
@@ -2170,9 +2348,9 @@
                 confirmClassName: 'btn-danger',
                 triggerEl: cancelButton,
             });
-            if (confirmed) {
-                await cancelUpload();
-                await refreshEncryptedLists();
+            if (confirmed && session === transferState.activeSession) {
+                const result = await cancelUpload();
+                if (result && !transferState.activeSession) await refreshEncryptedLists();
             }
         })().catch(reportUiError);
     });
@@ -2258,8 +2436,8 @@
         const password = unlockPasswordInput?.value ?? '';
         if (unlockPasswordInput) unlockPasswordInput.value = '';
         void unlockEncryptedFile({ id: fileId, password })
-            .then(() => {
-                hideUnlockForm();
+            .then((unlocked) => {
+                if (unlocked && transferState.selectedUnlockId === fileId) hideUnlockForm();
             })
             .catch(reportUiError);
     });
@@ -2328,6 +2506,7 @@
             'clear-download-cache': clearDownloadCache,
             'show-cached-download': showCachedDownload,
         },
+        getStatus: transferStatus,
         getState: () => ({
             enabled: transferState.enabled,
             capabilityStatus: transferState.capabilityStatus,

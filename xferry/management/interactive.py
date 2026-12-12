@@ -25,7 +25,7 @@ from .configuration import (
 from .terminal import Back, Choice, TerminalUI, get_ui
 
 if TYPE_CHECKING:
-    from .deployment import OperationResult
+    from .deployment import OperationResult, StateName
     from .instances import Instance
 
 _PATH_FIELDS = frozenset({"files_dir", "state_dir", "cert_file", "key_file"})
@@ -384,6 +384,7 @@ def menu(
 ) -> int:
     from .application import default_application
     from .instances import discover_instances, foreground_config
+    from .wizard import primary_command, primary_label
 
     terminal = ui or get_ui(language)
     selected_id: str | None = None
@@ -393,7 +394,9 @@ def menu(
             selected = next((item for item in found if item.id == selected_id), None)
             if selected is None and len(found) == 1:
                 selected = found[0]
-            state = default_application().observe(selected).state if selected else "absent"
+            state: StateName = (
+                default_application().observe(selected).state if selected else "absent"
+            )
             rows: list[tuple[str, str]] = [(_t(language, "State", "Состояние"), state)]
             if selected:
                 rows += [
@@ -403,21 +406,10 @@ def menu(
             elif len(found) > 1:
                 rows = [(_t(language, "Servers", "Серверы"), str(len(found)))]
             terminal.panel("xferry", rows)
-            labels = {
-                "absent": ("Set up a server", "Установить сервер"),
-                "running": ("Manage running server", "Настроить работающий сервер"),
-                "stopped": ("Start installed server", "Запустить установленный сервер"),
-                "incomplete": ("Recover installation", "Восстановить установку"),
-                "retained": (
-                    "Reinstall with retained data",
-                    "Переустановить с сохранёнными данными",
-                ),
-                "broken": ("Diagnose installation", "Диагностика установки"),
-            }
             primary = (
                 _t(language, "Manage installed server", "Управлять установленным сервером")
                 if len(found) > 1 and selected is None
-                else _t(language, *labels[state])
+                else primary_label(state, language)
             )
             choices = [Choice("primary", primary, shortcut="1")]
             if len(found) > 1:
@@ -462,15 +454,7 @@ def menu(
                     state = default_application().observe(selected).state
                 selection = ["--instance", selected.id] if selected else []
                 if action == "primary":
-                    if state in {"retained", "incomplete"} and selected:
-                        command = ["setup", "--backend", selected.backend, *selection]
-                    else:
-                        command = [
-                            {"running": "config", "stopped": "start", "broken": "doctor"}.get(
-                                state, "setup"
-                            ),
-                            *selection,
-                        ]
+                    command = primary_command(state, selected)
                 elif action == "run":
                     saved = foreground_config()
                     command = ["run", *(["--config", str(saved)] if saved.is_file() else [])]

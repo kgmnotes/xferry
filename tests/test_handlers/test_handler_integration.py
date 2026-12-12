@@ -197,7 +197,8 @@ class TestHandleGet:
     ):
         artifact = upload_dir / "smuggle_0123456789abcdef.shtm"
         artifact.write_text("<!DOCTYPE html><script>window.ok=true</script>", encoding="utf-8")
-        server._temp_smuggle_files.add(str(artifact))
+        with server._get_handler_context().smuggle_temp.transaction() as registry:
+            registry.add(artifact)
 
         req = make_request("GET", f"/uploads/{artifact.name}")
         resp = server.handle_get(req)

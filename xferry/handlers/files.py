@@ -9,7 +9,6 @@ import logging
 import mimetypes
 import re
 import shutil
-from collections.abc import Callable
 from datetime import datetime, timezone
 from email.utils import formatdate
 from pathlib import Path
@@ -22,6 +21,7 @@ from ..http.multipart import MultipartError, parse_single_file_multipart
 from ..smuggle.policy import SMUGGLE_OUTPUT_CONTENT_TYPES
 from ..storage import UploadStorageQuotaExceeded
 from .base import BaseHandler, get_package_resource
+from .context import SmuggleTempRegistry
 from .upload_diagnostics import UploadDiagnostics, add_upload_diagnostics
 
 logger = logging.getLogger("xferry")
@@ -164,24 +164,35 @@ class FileHandlersMixin(BaseHandler):
 
     def _serve_file(self, file_path: Path, request: HTTPRequest) -> HTTPResponse:
         """Build a 200 response for *file_path* with ETag, cache, and CSP headers."""
-        url_path = request.path.lstrip("/")
+        if not self._is_upload_descendant(file_path):
+            if request.path.lstrip("/") in ("", "index.html"):
+                return self._serve_app_shell(file_path)
+            return self._file_response(file_path, request, is_user_upload=False, is_smuggle=False)
 
-        # ETag / conditional request support
-        etag = self._compute_etag(file_path)
-        st = file_path.stat()
-        last_modified = formatdate(st.st_mtime, usegmt=True)
-        is_user_upload = self._is_upload_descendant(file_path)
-        file_path_str = str(file_path)
-        smuggle_coordinator = self._get_handler_context().smuggle_temp
-        is_smuggle = smuggle_coordinator.contains(file_path_str)
-        if is_smuggle:
-            claim = getattr(smuggle_coordinator, "_claim", None)
-            if callable(claim) and not claim(file_path_str):
+        coordinator = self._get_handler_context().smuggle_temp
+        with coordinator.transaction() as registry:
+            if not file_path.is_file():
                 return self._not_found(request.path)
-        is_app_shell = url_path in ("", "index.html") and not is_user_upload and not is_smuggle
-        if is_app_shell:
-            return self._serve_app_shell(file_path)
+            owned = registry.contains(file_path)
+            if owned and registry.is_claimed(file_path):
+                return self._not_found(request.path)
+            response = self._file_response(
+                file_path, request, is_user_upload=True, is_smuggle=owned
+            )
+            if owned:
+                claim = registry.claim(file_path)
+                if claim is None:
+                    return self._not_found(request.path)
+                response.stream_identity = claim
+                response.stream_cleanup = lambda: coordinator._finish(file_path, claim)
+            return response
 
+    def _file_response(
+        self, file_path: Path, request: HTTPRequest, *, is_user_upload: bool, is_smuggle: bool
+    ) -> HTTPResponse:
+        url_path = request.path.lstrip("/")
+        etag = self._compute_etag(file_path)
+        last_modified = formatdate(file_path.stat().st_mtime, usegmt=True)
         cache_control = self._cache_control_header(
             url_path,
             request,
@@ -194,8 +205,6 @@ class FileHandlersMixin(BaseHandler):
             response.set_header("ETag", etag)
             response.set_header("Last-Modified", last_modified)
             response.set_header("Cache-Control", cache_control)
-            if is_smuggle:
-                response.stream_cleanup = self._cleanup_smuggle_stream(file_path, file_path_str)
             return response
 
         response = HTTPResponse(200)
@@ -214,14 +223,7 @@ class FileHandlersMixin(BaseHandler):
             is_user_upload and not is_smuggle and self._should_force_download(content_type)
         )
         content_type = self._safe_upload_content_type(content_type, force_download)
-        if is_smuggle:
-            response.set_file(
-                file_path,
-                content_type,
-                stream_cleanup=self._cleanup_smuggle_stream(file_path, file_path_str),
-            )
-        else:
-            response.set_file(file_path, content_type)
+        response.set_file(file_path, content_type)
 
         if force_download:
             safe_download_name = file_path.name.replace('"', "")
@@ -237,24 +239,6 @@ class FileHandlersMixin(BaseHandler):
             response.set_header("Content-Security-Policy", HTML_CONTENT_SECURITY_POLICY)
 
         return response
-
-    def _cleanup_smuggle_stream(self, file_path: Path, file_path_str: str) -> Callable[[], None]:
-        """Return a cleanup callback for a streamed temporary SMUGGLE file."""
-
-        def cleanup() -> None:
-            try:
-                file_path.unlink()
-                logger.debug(f"Smuggle file cleaned up: {file_path.name}")
-            except OSError:
-                pass
-            coordinator = self._get_handler_context().smuggle_temp
-            release = getattr(coordinator, "_release", None)
-            if callable(release):
-                release(file_path_str)
-            else:
-                coordinator.discard(file_path_str)
-
-        return cleanup
 
     def _is_upload_descendant(self, file_path: Path) -> bool:
         """Return True when *file_path* resolves under the user upload directory."""
@@ -348,11 +332,21 @@ class FileHandlersMixin(BaseHandler):
         if file_path is None:
             return self._invalid_delete_path(request.path)
 
+        with self._get_handler_context().smuggle_temp.transaction() as registry:
+            return self._delete_locked(request, file_path, clear_value, registry)
+
+    def _delete_locked(
+        self,
+        request: HTTPRequest,
+        file_path: Path,
+        clear_value: str | None,
+        registry: SmuggleTempRegistry,
+    ) -> HTTPResponse:
         if not file_path.exists():
             return self._not_found(request.path)
 
         if self._is_upload_root(file_path) and clear_value == "true":
-            return self._clear_uploads_directory()
+            return self._clear_uploads_directory(registry)
 
         # Reject directories
         if file_path.is_dir():
@@ -373,7 +367,7 @@ class FileHandlersMixin(BaseHandler):
         try:
             deleted_name = file_path.name
             file_path.unlink()
-            self._get_handler_context().smuggle_temp.discard(file_path)
+            registry.discard(file_path)
             logger.debug(f"DELETE {deleted_name}")
             return json_response(
                 {
@@ -489,7 +483,7 @@ class FileHandlersMixin(BaseHandler):
             return "busy"
         return "io_error"
 
-    def _clear_uploads_directory(self) -> HTTPResponse:
+    def _clear_uploads_directory(self, registry: SmuggleTempRegistry) -> HTTPResponse:
         """Delete user-visible contents from uploads/, preserving hidden service files."""
         deleted_files = 0
         deleted_dirs = 0
@@ -516,10 +510,9 @@ class FileHandlersMixin(BaseHandler):
                     }
                 )
 
-        coordinator = self._get_handler_context().smuggle_temp
-        for registered_path in coordinator.snapshot():
+        for registered_path in registry.snapshot():
             if not Path(registered_path).exists():
-                coordinator.discard(registered_path)
+                registry.discard(registered_path)
 
         if failures:
             return self._error_response(

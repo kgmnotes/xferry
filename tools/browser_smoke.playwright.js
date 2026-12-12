@@ -1581,7 +1581,8 @@ async (page) => {
   }
 
   async function assertApplicationModuleContract() {
-    const contract = await page.evaluate(() => {
+    const expectedWorkflows = spaRuntimeRequirements.workflows;
+    const contract = await page.evaluate((workflows) => {
       const app = window.XferryApp;
       if (!app) {
         throw new Error("XferryApp namespace is unavailable");
@@ -1613,6 +1614,13 @@ async (page) => {
         unknownCommandRejected = true;
       }
 
+      // Keep the original privacy assertion without exporting legacy snapshots.
+      const legacyStates = ["upload", "requests", "files", "advanced", "notepad"]
+        .map((name) => app.getState(name));
+      if (/sessionid|derivedkey|notebody|filename|title/i.test(JSON.stringify(legacyStates))) {
+        throw new Error("Legacy workflow snapshot exposes a private field");
+      }
+
       return {
         surface,
         accidentalGlobals,
@@ -1623,16 +1631,27 @@ async (page) => {
         unknownEventRejected,
         unknownCommandRejected,
         namespaceWritable: Object.getOwnPropertyDescriptor(window, "XferryApp")?.writable,
-        workflowStates: Object.fromEntries(
-          ["upload", "requests", "files", "advanced", "notepad"].map((name) => [
-            name,
-            app.getState(name),
-          ])
-        ),
+        workflowStatuses: Object.fromEntries(workflows.map((name) => {
+          const status = app.getWorkflowStatus(name);
+          const { phases, actions, counts } = status;
+          if (![status, phases, actions, counts, ...Object.values(actions)].every(Object.isFrozen)
+              || !Object.keys(phases).length || !Object.keys(actions).length
+              || JSON.stringify(status) !== JSON.stringify(app.getWorkflowStatus(name))) {
+            throw new Error(`Invalid or unstable workflow status for ${name}`);
+          }
+          const button = {
+            upload: ["#uploadBtn", "send"],
+            requests: ["#requestBatchStopBtn", "stop"],
+            advanced: ["#opsecUploadBtn", "send"],
+          }[name];
+          if (button && document.querySelector(button[0]).disabled === actions[button[1]].enabled) {
+            throw new Error(`Action availability disagrees with the control for ${name}`);
+          }
+          return [name, status];
+        })),
       };
-    });
+    }, expectedWorkflows);
 
-    const expectedWorkflows = ["upload", "requests", "files", "advanced", "notepad"];
     const missingWorkflows = expectedWorkflows.filter(
       (name) => !Array.isArray(contract.surface.workflows[name])
     );
@@ -1656,10 +1675,10 @@ async (page) => {
       );
     }
 
-    const serializedStates = JSON.stringify(contract.workflowStates).toLowerCase();
+    const serializedStates = JSON.stringify(contract.workflowStatuses).toLowerCase();
     for (const forbiddenKey of ["sessionid", "derivedkey", "notebody", "filename", "title"]) {
       if (serializedStates.includes(forbiddenKey)) {
-        throw new Error(`Workflow state snapshot exposes forbidden key: ${forbiddenKey}`);
+        throw new Error(`Workflow status exposes forbidden key: ${forbiddenKey}`);
       }
     }
   }
@@ -1674,6 +1693,9 @@ async (page) => {
         "handle-files",
         [new File(["safe"], payload, { type: "text/plain" })]
       );
+      if (JSON.stringify(app.getWorkflowStatus("upload")).includes(payload)) {
+        throw new Error("Workflow status leaked an upload name");
+      }
       const uploadName = document.querySelector("#fileList .file-name");
       const uploadSafe = Boolean(
         uploadName &&

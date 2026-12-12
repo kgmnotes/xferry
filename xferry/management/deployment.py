@@ -111,6 +111,16 @@ class OperationPlan:
     instance_id: str | None = None
     steps: tuple[str, ...] = ()
     retains: tuple[str, ...] = ()
+    removes: tuple[str, ...] = ()
+    uncertain: tuple[str, ...] = ()
+
+    def to_json(self) -> dict[str, object]:
+        fields = asdict(self)
+        if self.action not in {"uninstall", "purge"}:
+            # Existing setup plans have a fixed shape.
+            fields.pop("removes")
+            fields.pop("uncertain")
+        return fields
 
 
 @dataclass(frozen=True)
@@ -148,7 +158,7 @@ class OperationResult:
             "message": self.message,
             "details": dict(self.details),
             "url": self.url,
-            "plan": asdict(self.plan) if self.plan else None,
+            "plan": self.plan.to_json() if self.plan else None,
             "state": self.state.to_json() if self.state else None,
         }
 

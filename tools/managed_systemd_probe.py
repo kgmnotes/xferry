@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 SOURCE_VERSION = "0.5.0"
@@ -478,7 +478,7 @@ def _setup_outcome(result: Mapping[str, Any], *, files_dir: Path) -> str:
         and result["state"] is None,
         "setup_outcome_invalid",
     )
-    return identity
+    return cast(str, identity)
 
 
 def _doctor_statuses() -> dict[str, str]:
@@ -596,10 +596,10 @@ def _release_outcome(
     else:
         _require(
             details["code"] == "rollback_complete"
-            and details["before"] is None
-            and details["target"] is None
-            and details["active"] is None
-            and details["rollback"] == "not_attempted",
+            and details["before"] == target
+            and details["target"] == source
+            and details["active"] == source
+            and details["rollback"] == "not_needed",
             "rollback_outcome_invalid",
         )
 

@@ -22,6 +22,7 @@ from .deployment import (
     Credentials,
     DeploymentSpec,
     ObservedState,
+    OperationPlan,
     OperationResult,
     OwnershipReceipt,
     resource_receipt,
@@ -34,6 +35,15 @@ from .instances import Instance, dedicated_files_folder, unregister_instance
 from .model import ManagedLayout
 from .ownership import restore_directory_access
 from .progress import ProgressObserver, emit_progress, progress_stage, run_stage, with_progress
+from .removal import (
+    RemovalPlanChanged,
+    check_reviewed_plan,
+    confirmation_required,
+    private_children,
+    removal_blocked,
+    removal_plan,
+    removal_preview,
+)
 from .system import FilesystemTransaction, managed_mutation
 
 if TYPE_CHECKING:
@@ -419,6 +429,7 @@ class NativeBackend:
         dry_run: bool = False,
         purge: bool = False,
         confirmed: bool = False,
+        reviewed_plan: OperationPlan | None = None,
         version: str | None = None,
         channel: Channel | None = None,
         expected_source_commit: str | None = None,
@@ -429,9 +440,7 @@ class NativeBackend:
         **_: object,
     ) -> OperationResult:
         if action == "uninstall" and purge and not dry_run and confirmed is not True:
-            return OperationResult(
-                2, "Purge requires confirmation; use --yes or confirm the prompt."
-            )
+            return confirmation_required()
         spec = self._validate(instance)
         state = self.observe(instance)
         if action == "status":
@@ -446,7 +455,34 @@ class NativeBackend:
                     "build_id": spec.artifact.get("build_id"),
                 },
             )
-        if dry_run and action not in {"update", "rollback"}:
+        if action == "uninstall":
+            known_resources = {
+                spec.profile: "file",
+                self.layout.config_file: "file",
+                self.layout.auth_file: "secret",
+                self.layout.unit_file: "file",
+                self.layout.data_root: "tree",
+            }
+            if any(
+                known_resources.get(Path(receipt.path)) != receipt.kind
+                for receipt in spec.ownership.resources
+            ):
+                raise ValueError("ownership receipt disagrees with native deployment paths")
+            if self._unit_changed(spec):
+                return removal_blocked(
+                    spec,
+                    "Systemd unit changed independently; retained for review.",
+                    retained=(str(self.layout.unit_file),),
+                )
+            if dry_run:
+                from .managed_state import has_unsupported_managed_state
+
+                if has_unsupported_managed_state(self.layout):
+                    return removal_blocked(
+                        spec, "Native deployment ownership could not be verified."
+                    )
+                return removal_preview(self._removal_plan(instance, spec, purge), state)
+        elif dry_run and action not in {"update", "rollback"}:
             return OperationResult(0, f"Native {action} validated; no changes made.", state=state)
         if action == "logs":
             if not 1 <= lines <= 10000:
@@ -501,21 +537,16 @@ class NativeBackend:
                     expected_build_id=expected_build_id,
                 )
         if action == "uninstall":
-            unit = next(
-                (
-                    resource
-                    for resource in spec.ownership.resources
-                    if resource.path == str(self.layout.unit_file)
-                ),
-                None,
+
+            def verify_ownership() -> None:
+                if self._validate(instance) != spec or self._unit_changed(spec):
+                    raise RemovalPlanChanged
+                if reviewed_plan is not None:
+                    check_reviewed_plan(self._removal_plan(instance, spec, purge), reviewed_plan)
+
+            release_result = manager.uninstall(
+                False, True, False, verify_ownership=verify_ownership
             )
-            if self.layout.unit_file.exists() and (unit is None or not resource_unchanged(unit)):
-                return OperationResult(
-                    1,
-                    "Systemd unit changed independently; retained for review.",
-                    details={"retained": [str(self.layout.unit_file)]},
-                )
-            release_result = manager.uninstall(False, True, False)
             if release_result.exit_code:
                 return OperationResult(release_result.exit_code, release_result.message)
             if purge:
@@ -579,14 +610,56 @@ class NativeBackend:
                 "target": release_result.target,
                 "active": release_result.active,
                 "rollback": release_result.rollback,
-                "next_actions": list(release_result.next_actions),
+                "next_actions": list(release_result.next_actions)
+                or (
+                    [f"xferry doctor --instance {instance.id}"]
+                    if release_result.rollback in {"restored", "incomplete"}
+                    else []
+                ),
             },
             state=self.observe(instance),
+        )
+
+    def _unit_changed(self, spec: DeploymentSpec) -> bool:
+        path = self.layout.unit_file
+        if not path.exists() and not path.is_symlink():
+            return False
+        return not any(
+            entry.path == str(path) and resource_unchanged(entry)
+            for entry in spec.ownership.resources
+        )
+
+    def _removal_plan(self, instance: Instance, spec: DeploymentSpec, purge: bool) -> OperationPlan:
+        from .managed_state import retained_state_path
+
+        runtime = [
+            str(path) for path in (self.layout.release_root, self.layout.unit_file) if path.exists()
+        ]
+        retained = []
+        link = self.layout.cli_link
+        if link.is_symlink() and link.readlink() == Path("/opt/xferry/current/xferry"):
+            runtime.append(str(link))
+        elif link.is_symlink() or link.exists():
+            retained.append(str(link))
+        marker = retained_state_path(self.layout)
+        return removal_plan(
+            spec,
+            instance.manifest,
+            purge=purge,
+            runtime=tuple(runtime),
+            private=(str(marker),) if marker.exists() else (),
+            retained=tuple(retained),
         )
 
     def _purge(self, instance: Instance, spec: DeploymentSpec) -> OperationResult:
         retained = [str(spec.files_dir)]
         with self._mutation(instance):
+            if (
+                self._validate(instance) != spec
+                or self.layout.unit_file.exists()
+                or self.layout.release_root.exists()
+            ):
+                raise RemovalPlanChanged
             acl_cleanup_ok = True
             for acl in spec.ownership.acl:
                 if not restore_directory_access(acl):
@@ -607,12 +680,10 @@ class NativeBackend:
                         continue
                     # Public files remain even when located beneath state. Never
                     # follow symlinks while deleting private runtime-owned state.
-                    for child in path.iterdir():
-                        if spec.files_dir == child or spec.files_dir.is_relative_to(child):
-                            continue
-                        if child.is_symlink():
-                            retained.append(str(child))
-                        elif child.is_dir():
+                    children, preserved = private_children(path, spec.files_dir)
+                    retained.extend(str(child) for child in preserved if child != spec.files_dir)
+                    for child in children:
+                        if child.is_dir():
                             shutil.rmtree(child)
                         else:
                             child.unlink()

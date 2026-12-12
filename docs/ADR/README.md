@@ -1,7 +1,7 @@
 # Architecture Decision Records
 
 These records describe accepted architecture and retain superseded decisions
-as historical context. Eleven decisions are active and accepted; ADR-006 is
+as historical context. Twelve decisions are active and accepted. ADR-006 is
 superseded by ADR-011 and ADR-005 by ADR-013.
 
 | ID | Status | Decision |
@@ -19,6 +19,7 @@ superseded by ADR-011 and ADR-005 by ADR-013.
 | [ADR-011](ADR-011-controlled-distribution.md) | Accepted | Controlled distribution and staged activation |
 | [ADR-012](ADR-012-encrypted-streaming-transfers.md) | Accepted | Client-encrypted streaming transfers |
 | [ADR-013](ADR-013-unified-deployment-and-capacity.md) | Accepted | Unified lifecycle, configuration and bounded capacity |
+| [ADR-014](ADR-014-workflow-state.md) | Accepted | Keep workflow state with its owner |
 
 A new decision should state its context, choice, and consequences. Change the
 active set when implementation changes; use Git history for earlier text.
