@@ -47,7 +47,9 @@ def private_children(root: Path, files_dir: Path) -> tuple[list[Path], list[Path
     remove: list[Path] = []
     retain: list[Path] = []
     for child in sorted(root.iterdir()):
-        if files_dir.is_relative_to(child) or child.is_symlink():
+        # The native service bind-mounts an external share over the default
+        # files directory. Uploads from before a remap still live underneath.
+        if child.name == "files" or files_dir.is_relative_to(child) or child.is_symlink():
             retain.append(child)
         else:
             remove.append(child)

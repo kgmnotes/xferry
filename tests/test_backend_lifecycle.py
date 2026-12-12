@@ -764,6 +764,33 @@ def test_native_purge_preview_preserves_nested_public_files_and_symlinks(tmp_pat
     assert str(layout.data_root) not in preview.plan.removes
 
 
+def test_native_purge_keeps_previous_default_share_after_remapping(tmp_path):
+    app, item, runner, layout = native(tmp_path, running=True)
+    # The external share is mounted over this directory only inside the service.
+    original = layout.data_root / "files"
+    original.mkdir()
+    current = item.spec.files_dir
+    (original / "previous.txt").write_text("before remapping")
+    (current / "current.txt").write_text("after remapping")
+    notes = layout.data_root / "notes"
+    notes.mkdir()
+    (notes / "private.enc").write_bytes(b"private")
+    _simulate_native_runtime_removal(app, runner, layout)
+
+    preview = app.operate("uninstall", item, purge=True, dry_run=True)
+    assert preview.exit_code == 0
+    assert {str(original), str(current)} <= set(preview.plan.retains)
+    assert str(layout.data_root) not in preview.plan.removes
+    assert str(notes) in preview.plan.removes
+
+    result = app.operate("uninstall", item, purge=True, confirmed=True, reviewed_plan=preview.plan)
+    assert result.exit_code == 0
+    assert {str(original), str(current)} <= set(result.details["retained"])
+    assert (original / "previous.txt").read_text() == "before remapping"
+    assert (current / "current.txt").read_text() == "after remapping"
+    assert not notes.exists()
+
+
 @pytest.mark.parametrize("backend", ["native", "docker"])
 def test_removal_preview_blocks_independently_changed_runtime_files(tmp_path, backend):
     if backend == "native":
