@@ -258,6 +258,57 @@ def test_create_conflict_and_strict_json_errors_are_stable(tmp_path: Path) -> No
     assert _error(unknown)["field"] == "name"
 
 
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("version", True),
+        ("plaintext_size", -1),
+        ("chunk_size", 1),
+        ("chunk_count", 0),
+        ("salt", None),
+        ("salt", "%%"),
+        ("salt", "AA"),
+        ("nonce_prefix", "AA"),
+        ("encrypted_metadata", "AA"),
+    ],
+)
+def test_invalid_manifest_changes_never_replace_an_existing_partial(
+    tmp_path: Path, field: str, invalid: object
+) -> None:
+    server = make_server(root_dir=str(tmp_path), quiet=True, encrypted_uploads=True)
+    manifest = _manifest()
+    before = _create(server, manifest)
+    payload = {**_manifest_payload(manifest), field: invalid}
+    path = f"/_xferry/encrypted-uploads/{FILE_ID}"
+
+    response = server._dispatch_handler(_json_request("PUT", path, payload))
+
+    assert response.status_code == 400
+    assert _error(response)["field"] == field
+    assert server._dispatch_handler(make_request("GET", path)).body == before.body
+
+
+def test_chunk_and_completion_retries_cannot_reopen_a_finished_or_deleted_upload(
+    tmp_path: Path,
+) -> None:
+    server = make_server(root_dir=str(tmp_path), quiet=True, encrypted_uploads=True)
+    manifest, _, _, ciphertext = _prepare_encrypted_file(server)
+    path = f"/_xferry/encrypted-files/{FILE_ID}"
+
+    repeated = _put_chunk(server, manifest, ciphertext)
+    assert json.loads(repeated.body)["encrypted_chunk"]["stored"] is False
+    assert _put_chunk(server, manifest, ciphertext[:-1]).status_code == 400
+    assert _put_chunk(server, manifest, ciphertext, index=1).status_code == 400
+    assert _put_chunk(server, manifest, ciphertext, resume_mac=b"short").status_code == 400
+    assert _put_chunk(server, manifest, bytes(len(ciphertext))).status_code == 409
+    assert server._dispatch_handler(make_request("DELETE", path)).status_code == 200
+    assert _put_chunk(server, manifest, ciphertext).status_code == 404
+    assert _complete(server).status_code == 404
+    assert server._dispatch_handler(make_request("GET", f"{path}/data")).status_code == 404
+    assert server.encrypted_storage is not None
+    assert server.encrypted_storage.list_files() == ()
+
+
 def test_chunk_upload_is_idempotent_and_rejects_conflicts_or_bad_headers(
     tmp_path: Path,
 ) -> None:
@@ -384,6 +435,37 @@ def test_partial_delete_and_route_method_errors_are_stable(tmp_path: Path) -> No
     assert json.loads(deleted.body) == {"deleted_encrypted_upload": {"id": FILE_ID}}
     assert missing.status_code == 404
     assert malformed_path.status_code == 404
+
+
+@pytest.mark.parametrize("cancel_partial", [True, False])
+def test_delete_rechecks_namespace_at_the_storage_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_partial: bool
+) -> None:
+    """A completion or replacement wins the race before the DELETE reaches storage."""
+    server = make_server(root_dir=str(tmp_path), quiet=True, encrypted_uploads=True)
+    storage = server.encrypted_storage
+    assert storage is not None
+    manifest = _manifest(plaintext_size=0)
+    storage.create(manifest)
+    if not cancel_partial:
+        storage.complete(FILE_ID)
+    delete = storage.delete
+
+    def interleaved_delete(file_id, **kwargs):
+        if cancel_partial:
+            storage.complete(file_id)
+        else:
+            assert delete(file_id)
+            storage.create(manifest)
+        return delete(file_id, **kwargs)
+
+    monkeypatch.setattr(storage, "delete", interleaved_delete)
+    collection = "encrypted-uploads" if cancel_partial else "encrypted-files"
+    response = server._dispatch_handler(make_request("DELETE", f"/_xferry/{collection}/{FILE_ID}"))
+    assert response.status_code == 404
+    record = storage.get(FILE_ID)
+    assert record is not None
+    assert record.status == ("complete" if cancel_partial else "partial")
 
 
 def test_complete_chunk_downloads_are_bounded_and_do_not_cross_chunk_boundaries(

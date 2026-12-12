@@ -29,7 +29,9 @@ const notepadState = {
     derivedKey: null,
     hasEcdh: false,
     initDone: false,
+    activeInitPromise: null,
     available: false,
+    connectionPhase: 'disconnected',
     ws: null,
     wsReconnectAttempt: 0,
     wsReconnectTimer: null,
@@ -39,9 +41,14 @@ const notepadState = {
     statusDetail: '',
     listCache: [],
     listMode: 'notes',
+    listPhase: 'idle',
+    listGeneration: 0,
     editorInstanceId: 0,
     dirtyVersion: 0,
     activeSavePromise: null,
+    savingVersion: 0,
+    savingEditor: 0,
+    mutation: null,
     pendingWsSaveOperations: new Map(),
     pendingWsOperations: new Map(),
     wsGeneration: 0,
@@ -77,15 +84,15 @@ function isNotepadMethodSupported() {
 }
 
 function notepadCanDeleteCurrent() {
-    return notepadState.available && isNotepadMethodSupported() && Boolean(notepadState.currentId);
+    return notepadCanClear() && Boolean(notepadState.currentId);
 }
 
 function notepadCanDeleteSelected() {
-    return notepadState.available && isNotepadMethodSupported() && notepadState.selectedIds.size > 0;
+    return notepadCanClear() && notepadState.selectedIds.size > 0;
 }
 
 function notepadCanClear() {
-    return notepadState.available && isNotepadMethodSupported();
+    return notepadState.available && isNotepadMethodSupported() && !notepadState.mutation;
 }
 
 function notepadGetDeleteSelectedButtonLabel() {
@@ -114,6 +121,7 @@ function notepadSyncDestructiveControls() {
 
 function refreshNotepadMethodAvailability() {
     const enabled = isNotepadMethodSupported();
+    if (notepadRefreshBtnEl) notepadRefreshBtnEl.disabled = !enabled;
     notepadTransportInputs.forEach(input => {
         if (input.value === 'ws') {
             input.disabled = !enabled;
@@ -224,7 +232,7 @@ if (notepadClearBtnEl) {
 }
 
 if (notepadRefreshBtnEl) {
-    notepadRefreshBtnEl.addEventListener('click', notepadRefreshList);
+    notepadRefreshBtnEl.addEventListener('click', notepadRefresh);
 }
 
 if (notepadNoteListEl) {
@@ -351,6 +359,8 @@ function notepadFormatListDate(updatedAt) {
 }
 
 function notepadMarkDirty() {
+    // A subsequent save can clear dirty before an earlier load returns.
+    notepadState.activeLoadRequestId = null;
     notepadState.dirtyVersion++;
     notepadState.dirty = true;
     document.body.classList.add('notepad-dirty');
@@ -428,6 +438,8 @@ function notepadMarkUnavailable(state) {
     notepadState.available = false;
     notepadState.hasEcdh = false;
     notepadState.initDone = true;
+    notepadState.listGeneration++;
+    notepadState.listPhase = 'unavailable';
     notepadState.session_id = null;
     notepadState.derivedKey = null;
     notepadState.currentId = null;
@@ -481,12 +493,14 @@ notepadTitleInput.addEventListener('input', () => {
 function notepadScheduleAutoSave() {
     if (!notepadState.initDone) return;
     notepadSetStatus('unsaved');
+    if (notepadState.mutation) return;
     clearTimeout(notepadState.autoSaveTimer);
     notepadState.autoSaveTimer = setTimeout(notepadSave, notepadGetDelay());
 }
 
 async function notepadConfirmDirtyTransition(options = {}) {
     if (!notepadState.dirty) return true;
+    if (notepadState.mutation) return false;
 
     clearTimeout(notepadState.autoSaveTimer);
     notepadState.autoSaveTimer = null;
@@ -502,6 +516,7 @@ async function notepadConfirmDirtyTransition(options = {}) {
     if (saved && !notepadState.dirty) {
         return true;
     }
+    if (notepadState.mutation) return false;
 
     const confirmed = await showConfirmDialog({
         title: t('notepadDiscardTitle'),
@@ -551,6 +566,7 @@ function notepadSetStatus(state, detail = '') {
 }
 
 function notepadSetConnStatus(cls, title) {
+    notepadState.connectionPhase = cls;
     notepadConnStatus.className = 'notepad-connection-status ' + cls;
     notepadConnStatus.dataset.state = cls;
     notepadConnStatus.dataset.transport = notepadGetTransport();
@@ -642,27 +658,42 @@ function base64ToUint8(b64) {
 // ── ECDH Session Init ───────────────────────────────────
 
 async function notepadInit() {
+    if (notepadState.activeInitPromise) return notepadState.activeInitPromise;
     if (!isNotepadMethodSupported()) {
-        notepadMarkUnavailable('unavailableServer');
+        if (!notepadState.available) notepadMarkUnavailable('unavailableServer');
         return;
     }
 
-    if (notepadState.initDone) {
-        if (notepadState.available) {
-            notepadRefreshList();
-        }
-        return;
+    if (notepadState.available) return notepadRefreshList();
+    notepadState.activeInitPromise = notepadConnectSession();
+    try {
+        await notepadState.activeInitPromise;
+    } finally {
+        notepadState.activeInitPromise = null;
     }
+}
+
+function notepadRefresh(options = {}) {
+    if (!isNotepadMethodSupported()) return;
+    return notepadState.available ? notepadRefreshList(options) : notepadInit();
+}
+
+async function notepadConnectSession() {
     notepadSetStatus('connecting');
     notepadSetConnStatus('connecting', t('notepadConnecting'));
 
     try {
         await notepadInitSession();
+        if (!isNotepadMethodSupported()) {
+            notepadMarkUnavailable('unavailableServer');
+            return;
+        }
         notepadState.available = true;
         notepadState.initDone = true;
         notepadSetEditingEnabled(true);
         notepadSetStatus('connected');
         notepadSetConnStatus('connected', t('notepadConnected'));
+        if (notepadGetTransport() === 'ws') notepadConnectWs();
         notepadRefreshList();
     } catch (e) {
         if (e && e.message === 'server-crypto-unavailable') {
@@ -1150,13 +1181,22 @@ async function notepadFallbackWsSave(requestId) {
         );
     } catch (error) {
         console.error('[Notepad] Save fallback error:', error);
-        notepadSetStatus('error', error.message);
+        notepadSaveError(entry.snapshot, error.message);
     }
     entry.completed = true;
     entry.resolve(success);
 }
 
+function notepadSaveError(snapshot, message) {
+    if (snapshot.editorInstanceId === notepadState.editorInstanceId
+        && snapshot.dirtyVersion === notepadState.dirtyVersion) {
+        notepadSetStatus('error', message);
+    }
+    return false;
+}
+
 function notepadApplySaveSuccess(snapshot, result, options = {}) {
+    if (!result || result.id !== snapshot.id) return notepadSaveError(snapshot, t('error'));
     const sameEditor = snapshot && snapshot.editorInstanceId === notepadState.editorInstanceId;
 
     if (sameEditor) {
@@ -1179,6 +1219,7 @@ function notepadApplySaveSuccess(snapshot, result, options = {}) {
     if (options.refreshList !== false) {
         notepadRefreshList();
     }
+    return true;
 }
 
 function notepadHandleWsMessage(msg, rawText = '') {
@@ -1213,8 +1254,10 @@ function notepadHandleWsMessage(msg, rawText = '') {
         if (msg.action === 'save') {
             const entry = notepadGetPendingWsSaveEntry(requestId);
             if (entry) {
+                notepadSaveError(entry.snapshot, msg.error.message || t('error'));
                 notepadCompletePendingWsSave(entry, false);
             }
+            return;
         }
         const operationEntry = notepadGetWsOperation(requestId);
         if (operationEntry && operationEntry.action === msg.action) {
@@ -1224,7 +1267,9 @@ function notepadHandleWsMessage(msg, rawText = '') {
                     ? msg.error.message
                     : t('error')
             );
+            return;
         }
+        if (requestId) return;
         const message = typeof msg.error.message === 'string' && msg.error.message
             ? msg.error.message
             : t('error');
@@ -1240,9 +1285,9 @@ function notepadHandleWsMessage(msg, rawText = '') {
 
     if (msg.action === 'save') {
         const entry = notepadGetPendingWsSaveEntry(requestId);
-        if (entry && msg.result.note) {
-            notepadApplySaveSuccess(entry.snapshot, msg.result.note, entry.options);
-            notepadCompletePendingWsSave(entry, true);
+        if (entry) {
+            const saved = notepadApplySaveSuccess(entry.snapshot, msg.result.note, entry.options);
+            notepadCompletePendingWsSave(entry, saved);
         }
         return;
     }
@@ -1269,6 +1314,24 @@ function notepadHandleWsMessage(msg, rawText = '') {
 // ── CRUD operations ─────────────────────────────────────
 
 async function notepadSave(options = {}) {
+    const action = notepadSaveAction();
+    if (!action.enabled) {
+        if (action.reason === 'unavailable') notepadSetStatus('sessionFailed');
+        return false;
+    }
+    // Debounced edits and explicit saves join the current write. If the draft
+    // changed while waiting, only the latest revision starts a subsequent write.
+    if (notepadState.activeSavePromise) {
+        const editor = notepadState.editorInstanceId;
+        const sameRevision = editor === notepadState.savingEditor
+            && notepadState.dirtyVersion === notepadState.savingVersion;
+        const saved = await notepadState.activeSavePromise;
+        if (editor !== notepadState.editorInstanceId) return false;
+        if (sameRevision || !notepadState.dirty) return saved;
+        return notepadSave(options);
+    }
+    notepadState.savingEditor = notepadState.editorInstanceId;
+    notepadState.savingVersion = notepadState.dirtyVersion;
     const savePromise = notepadRunSave(options);
     notepadState.activeSavePromise = savePromise;
     try {
@@ -1296,30 +1359,35 @@ async function notepadSaveSnapshotViaHttp(snapshot, dataB64, options = {}) {
     const result = notepadTryParseJson(respText);
 
     if (response.ok && result && result.note) {
-        notepadApplySaveSuccess(snapshot, result.note, options);
-        return true;
+        return notepadApplySaveSuccess(snapshot, result.note, options);
     }
 
-    notepadSetStatus('error', notepadErrorMessageFromResponse(response, result));
-    return false;
+    return notepadSaveError(snapshot, notepadErrorMessageFromResponse(response, result));
+}
+
+function notepadSaveAction() {
+    if (notepadState.mutation) return { enabled: false, reason: 'busy' };
+    if (!notepadState.available || !notepadState.derivedKey || !isNotepadMethodSupported()) {
+        return { enabled: false, reason: 'unavailable' };
+    }
+    if (!notepadState.currentId && !notepadState.pendingCreateNoteId
+        && !notepadTextarea.value && !notepadTitleInput.value.trim()) {
+        return { enabled: false, reason: 'empty_draft' };
+    }
+    return { enabled: true };
 }
 
 async function notepadRunSave(options = {}) {
-    if (!notepadState.available || !notepadState.derivedKey) {
-        notepadSetStatus('sessionFailed');
-        return false;
-    }
     clearTimeout(notepadState.autoSaveTimer);
     notepadState.autoSaveTimer = null;
 
     const snapshot = notepadCaptureSaveSnapshot();
 
-    if (!snapshot.text && !snapshot.titleRaw && !snapshot.id) return false;
-
     notepadSetStatus('saving');
 
     try {
         const encrypted = await notepadEncrypt(snapshot.text);
+        if (snapshot.editorInstanceId !== notepadState.editorInstanceId) return false;
         const dataB64 = uint8ToBase64(encrypted);
         const preparedSnapshot = notepadPrepareSaveSnapshot(snapshot);
 
@@ -1346,30 +1414,33 @@ async function notepadRunSave(options = {}) {
         return await notepadSaveSnapshotViaHttp(preparedSnapshot, dataB64, options);
     } catch (e) {
         console.error('[Notepad] Save error:', e);
-        notepadSetStatus('error', e.message);
-        return false;
+        return notepadSaveError(snapshot, e.message);
     }
 }
 
-async function notepadRefreshList(options = {}) {
-    if (!notepadState.available) return;
+async function notepadRefreshList(options = {}, generation = ++notepadState.listGeneration) {
+    const isCurrent = () => notepadState.available && generation === notepadState.listGeneration;
+    if (!isCurrent()) return;
+    notepadState.listPhase = 'loading';
+    const fail = (message = '') => {
+        if (!isCurrent()) return false;
+        notepadState.listPhase = 'error';
+        if (!notepadState.dirty) notepadSetStatus('loadError', message);
+        return false;
+    };
+    const apply = result => {
+        if (!isCurrent()) return false;
+        if (!result || !Array.isArray(result.notes)) return fail();
+        notepadState.listPhase = 'complete';
+        notepadRenderList(result.notes);
+        return true;
+    };
     if (!options.forceHttp && notepadGetTransport() === 'ws' && notepadState.ws && notepadState.ws.readyState === WebSocket.OPEN) {
-        void notepadRegisterWsOperation('list', {}, {
-            fallback: () => notepadRefreshList({ forceHttp: true }),
-            onSuccess: result => {
-                if (!result || !Array.isArray(result.notes)) {
-                    notepadSetStatus('loadError');
-                    return false;
-                }
-                notepadRenderList(result.notes);
-                return true;
-            },
-            onError: message => {
-                notepadSetStatus('loadError', message);
-                return false;
-            },
+        return notepadRegisterWsOperation('list', {}, {
+            fallback: () => notepadRefreshList({ forceHttp: true }, generation),
+            onSuccess: apply,
+            onError: fail,
         });
-        return;
     }
 
     try {
@@ -1377,20 +1448,12 @@ async function notepadRefreshList(options = {}) {
         const trace = notepadTraceHttpStart(path);
         const response = await sendCustomRequest('NOTE', SERVER_URL + path);
         const text = await response.text();
+        if (!isCurrent()) return;
         notepadTraceHttpComplete(trace, path, response, text, response.ok ? 'complete' : 'error');
         const result = notepadTryParseJson(text);
-        if (!response.ok) {
-            notepadSetStatus('loadError', notepadErrorMessageFromResponse(response, result));
-            return;
-        }
-        if (!result || !Array.isArray(result.notes)) {
-            notepadSetStatus('loadError');
-            return;
-        }
-        notepadRenderList(result.notes);
+        return response.ok ? apply(result) : fail(notepadErrorMessageFromResponse(response, result));
     } catch (e) {
-        console.error('[Notepad] List error:', e);
-        notepadSetStatus('loadError', e.message);
+        return fail(e.message);
     }
 }
 
@@ -1513,12 +1576,9 @@ async function notepadLoadNoteViaHttp(id, loadRequestId) {
         const trace = notepadTraceHttpStart(path);
         const response = await sendCustomRequest('NOTE', SERVER_URL + path);
         const text = await response.text();
+        if (!notepadIsActiveLoad(loadRequestId)) return;
         notepadTraceHttpComplete(trace, path, response, text, response.ok ? 'complete' : 'error');
         const result = notepadTryParseJson(text);
-
-        if (!notepadIsActiveLoad(loadRequestId)) {
-            return;
-        }
 
         if (!response.ok) {
             notepadSetStatus('loadError', notepadErrorMessageFromResponse(response, result));
@@ -1561,6 +1621,7 @@ async function notepadApplyLoadResult(note, data, options = {}) {
         notepadSetStatus('loaded');
         notepadRefreshList();
     } catch (e) {
+        if (!notepadIsActiveLoad(options.loadRequestId || null)) return;
         console.error('[Notepad] Decrypt/load error:', e);
         if (e.name === 'OperationError' || (e.message && e.message.includes('decrypt'))) {
             notepadSetStatus('decryptError', e.message);
@@ -1579,6 +1640,7 @@ async function notepadHandleHttpLoadResult(result, options = {}) {
 }
 
 async function notepadHandleWsLoadResult(result, options = {}) {
+    if (!notepadIsActiveLoad(options.loadRequestId || null)) return;
     if (!result || !result.note) {
         notepadSetStatus('loadError');
         return;
@@ -1617,6 +1679,47 @@ async function notepadNewNote(options = {}) {
     return true;
 }
 
+function notepadCaptureMutation(kind) {
+    const { currentId, editorInstanceId, dirtyVersion } = notepadState;
+    return { kind, currentId, editorInstanceId, dirtyVersion };
+}
+
+async function notepadRunMutation(mutation, operation) {
+    if (!notepadCanClear()) return false;
+    notepadState.mutation = mutation;
+    const pendingAutoSave = notepadState.autoSaveTimer !== null;
+    clearTimeout(notepadState.autoSaveTimer);
+    notepadState.autoSaveTimer = null;
+    notepadSyncDestructiveControls();
+    try {
+        // A first save can create a note. Let it settle before deleting, and
+        // leave newer edits in the editor until we know which note survived.
+        if (notepadState.activeSavePromise) await notepadState.activeSavePromise;
+        return await operation();
+    } finally {
+        notepadState.mutation = null;
+        notepadSyncDestructiveControls();
+        if (notepadState.dirty && (pendingAutoSave || mutation.dirtyVersion !== notepadState.dirtyVersion)) {
+            notepadScheduleAutoSave();
+        }
+    }
+}
+
+// A confirmed delete owns only the editor revision shown at confirmation.
+// Edits made while waiting survive as a draft if their old note was removed.
+function notepadReconcileDeletedEditor() {
+    const mutation = notepadState.mutation;
+    if (!mutation || mutation.editorInstanceId !== notepadState.editorInstanceId) return false;
+    // Clear includes IDs assigned by the save we just waited for.
+    if (mutation.kind !== 'clearing' && mutation.currentId !== notepadState.currentId) return false;
+    if (mutation.dirtyVersion === notepadState.dirtyVersion) return true;
+    notepadReplaceEditorState();
+    notepadState.currentId = null;
+    notepadMarkDirty();
+    notepadSetStatus('unsaved');
+    return false;
+}
+
 async function notepadDeleteNoteViaHttp(id, noteTitle) {
     try {
         const path = '/notes/' + id + '?action=delete';
@@ -1627,7 +1730,7 @@ async function notepadDeleteNoteViaHttp(id, noteTitle) {
         const result = notepadTryParseJson(text);
 
         if (response.ok && result && result.deleted_note && result.deleted_note.id === id) {
-            if (notepadState.currentId === id) {
+            if (notepadReconcileDeletedEditor()) {
                 notepadApplyNewNoteState();
             } else {
                 await notepadRefreshList({ forceHttp: true });
@@ -1659,6 +1762,7 @@ async function notepadDeleteNoteViaHttp(id, noteTitle) {
 
 async function notepadDeleteNote() {
     if (!notepadCanDeleteCurrent()) return;
+    const mutation = notepadCaptureMutation('deleting');
     const noteTitle = notepadTitleInput.value.trim() || t('notepadUntitled');
     const confirmed = await showConfirmDialog({
         title: t('notepadDeleteBtn'),
@@ -1670,16 +1774,19 @@ async function notepadDeleteNote() {
     });
     if (!confirmed) return;
 
-    const id = notepadState.currentId;
+    return notepadRunMutation(mutation, () => notepadDeleteConfirmed(mutation.currentId, noteTitle));
+}
+
+function notepadDeleteConfirmed(id, noteTitle) {
     if (notepadGetTransport() === 'ws' && notepadState.ws && notepadState.ws.readyState === WebSocket.OPEN) {
-        void notepadRegisterWsOperation('delete', { id }, {
+        return notepadRegisterWsOperation('delete', { id }, {
             fallback: () => notepadDeleteNoteViaHttp(id, noteTitle),
             onSuccess: result => {
                 if (!result || !result.deleted_note || result.deleted_note.id !== id) {
                     notepadSetStatus('error', t('error'));
                     return false;
                 }
-                if (notepadState.currentId === id) {
+                if (notepadReconcileDeletedEditor()) {
                     notepadApplyNewNoteState();
                 } else {
                     void notepadRefreshList();
@@ -1697,10 +1804,9 @@ async function notepadDeleteNote() {
                 return false;
             },
         });
-        return;
     }
 
-    await notepadDeleteNoteViaHttp(id, noteTitle);
+    return notepadDeleteNoteViaHttp(id, noteTitle);
 }
 
 function notepadResetEditorAfterDelete() {
@@ -1746,6 +1852,7 @@ function notepadDeleteSelectedOneViaWs(id) {
 async function notepadDeleteSelectedNotes() {
     if (!notepadCanDeleteSelected()) return;
 
+    const mutation = notepadCaptureMutation('deleting');
     const selectedIds = Array.from(notepadState.selectedIds);
     const selectedTitles = selectedIds.map(id => {
         const note = notepadState.listCache.find(item => item.id === id);
@@ -1762,7 +1869,12 @@ async function notepadDeleteSelectedNotes() {
     });
     if (!confirmed) return;
 
-    const deletedCurrent = selectedIds.includes(notepadState.currentId);
+    return notepadRunMutation(mutation, () => notepadDeleteConfirmedSelection(selectedIds));
+}
+
+async function notepadDeleteConfirmedSelection(selectedIds) {
+    const mutation = notepadState.mutation;
+    let deletedCurrent = false;
     const errors = [];
 
     for (const id of selectedIds) {
@@ -1773,20 +1885,27 @@ async function notepadDeleteSelectedNotes() {
             : await notepadDeleteSelectedOneViaHttp(id);
 
         if (outcome && outcome.ok) {
-                notepadState.selectedIds.delete(id);
+            notepadState.selectedIds.delete(id);
+            if (id === mutation.currentId) deletedCurrent = true;
         } else {
             errors.push(`${id}: ${outcome && outcome.message ? outcome.message : t('error')}`);
         }
     }
 
-    if (deletedCurrent) {
+    let editor = mutation.editorInstanceId;
+    if (deletedCurrent && notepadReconcileDeletedEditor()) {
         notepadResetEditorAfterDelete();
+        editor = notepadState.editorInstanceId;
     }
     notepadUpdateSelectedDeleteButton();
     await notepadRefreshList();
 
+    const sameRevision = editor === notepadState.editorInstanceId
+        && mutation.dirtyVersion === notepadState.dirtyVersion && !notepadState.dirty;
     if (errors.length) {
-        notepadSetStatus('error', errors.join('; '));
+        if (sameRevision) {
+            notepadSetStatus('error', errors.join('; '));
+        }
         await showNoticeDialog({
             title: t('notepadDeleteError'),
             message: errors.join('\n'),
@@ -1796,15 +1915,20 @@ async function notepadDeleteSelectedNotes() {
         return;
     }
 
-    notepadSetStatus('selectedDeleted');
-    notepadFocusStableControl(notepadRefreshBtnEl);
+    if (sameRevision) {
+        notepadSetStatus('selectedDeleted');
+        notepadFocusStableControl(notepadRefreshBtnEl);
+    }
 }
 
 function notepadCompleteClear(options = {}) {
+    notepadState.listGeneration++;
+    notepadState.listPhase = 'complete';
     notepadState.selectedIds.clear();
     notepadUpdateSelectedDeleteButton();
-    notepadResetEditorAfterDelete();
     notepadRenderList([]);
+    if (!notepadReconcileDeletedEditor()) return true;
+    notepadResetEditorAfterDelete();
     notepadSetStatus('cleared');
     if (options.focus) {
         notepadFocusStableControl(notepadRefreshBtnEl);
@@ -1855,6 +1979,7 @@ async function notepadClearNotesViaHttp() {
 async function notepadClearNotes() {
     if (!notepadCanClear()) return;
 
+    const mutation = notepadCaptureMutation('clearing');
     const confirmed = await showConfirmDialog({
         title: t('notepadClearBtn'),
         message: t('notepadClearConfirm'),
@@ -1865,8 +1990,12 @@ async function notepadClearNotes() {
     });
     if (!confirmed) return;
 
+    return notepadRunMutation(mutation, notepadClearConfirmed);
+}
+
+function notepadClearConfirmed() {
     if (notepadGetTransport() === 'ws' && notepadState.ws && notepadState.ws.readyState === WebSocket.OPEN) {
-        void notepadRegisterWsOperation('clear', {}, {
+        return notepadRegisterWsOperation('clear', {}, {
             fallback: () => notepadClearNotesViaHttp(),
             onSuccess: result => {
                 if (notepadApplyClearResult(result, { focus: true })) {
@@ -1886,10 +2015,9 @@ async function notepadClearNotes() {
                 return false;
             },
         });
-        return;
     }
 
-    await notepadClearNotesViaHttp();
+    return notepadClearNotesViaHttp();
 }
 
 app.on(app.events.LOCALE_CHANGED, notepadRefreshLocale);
@@ -1900,17 +2028,46 @@ app.on(app.events.WORKSPACE_CHANGED, ({ workspace }) => {
     }
 });
 
+function notepadMutationAction(allowed, missingTarget) {
+    if (allowed) return { enabled: true };
+    if (notepadState.mutation) return { enabled: false, reason: 'busy' };
+    return { enabled: false, reason: notepadCanClear() ? missingTarget : 'unavailable' };
+}
+
 app.registerWorkflow('notepad', {
     commands: {
         init: notepadInit,
         save: notepadSave,
-        refresh: notepadRefreshList,
+        refresh: notepadRefresh,
         'new-note': notepadNewNote,
         'delete-note': notepadDeleteNote,
         'delete-selected': notepadDeleteSelectedNotes,
         'clear-notes': notepadClearNotes,
         'refresh-methods': refreshNotepadMethodAvailability,
     },
+    getStatus: () => ({
+        phases: {
+            session: notepadState.activeInitPromise ? 'connecting' : notepadState.available
+                ? 'ready' : notepadState.initDone ? 'unavailable' : 'idle',
+            connection: notepadState.connectionPhase,
+            list: notepadState.listPhase,
+            editor: notepadState.dirty ? 'dirty' : 'clean',
+            save: notepadState.activeSavePromise ? 'saving' : 'idle',
+            mutation: notepadState.mutation?.kind || 'idle',
+        },
+        actions: {
+            save: notepadSaveAction(),
+            refresh: isNotepadMethodSupported() ? { enabled: true } : { enabled: false, reason: 'unsupported_method' },
+            'delete-note': notepadMutationAction(notepadCanDeleteCurrent(), 'no_note'),
+            'delete-selected': notepadMutationAction(notepadCanDeleteSelected(), 'no_selection'),
+            'clear-notes': notepadMutationAction(notepadCanClear()),
+        },
+        counts: {
+            notes: notepadState.listCache.length,
+            selected: notepadState.selectedIds.size,
+            pending: notepadState.pendingWsOperations.size + notepadState.pendingWsSaveOperations.size,
+        },
+    }),
     getState: () => ({
         available: notepadState.available,
         initialized: notepadState.initDone,

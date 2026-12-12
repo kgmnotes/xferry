@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from _thread import LockType
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
+from ..file_identity import FileIdentity
 from ..metrics import MetricsCollector
 from ..storage import UploadStorageService
 
@@ -17,113 +19,167 @@ if TYPE_CHECKING:
     from ..encrypted_storage import EncryptedStorageService
 
 
+logger = logging.getLogger("xferry")
+
+
+@dataclass(slots=True)
+class _Artifact:
+    identity: FileIdentity
+    phase: Literal["available", "claimed", "cleanup_pending"] = "available"
+
+
 class SmuggleTempRegistry:
-    """Registered SMUGGLE paths available only while coordination is held."""
+    """Bind registrations and stream claims to one generation under the coordinator lock."""
 
-    __slots__ = ("_claimed", "_paths")
-
-    def __init__(self, paths: set[str], claimed: set[str]) -> None:
+    def __init__(self, paths: set[str], receipts: Path | None = None) -> None:
         self._paths = paths
-        self._claimed = claimed
+        self._receipts = receipts
+        # The host's path index remains a compatibility view, never proof of ownership.
+        self._artifacts: dict[str, _Artifact] = {}
 
-    def contains(self, path: str | Path) -> bool:
-        """Return whether *path* is a registered temporary artifact."""
-        return str(path) in self._paths
+    @staticmethod
+    def _proof(path: Path, identity: FileIdentity) -> bytes:
+        directory = path.parent.stat()
+        fields = (directory.st_dev, directory.st_ino, *identity)
+        return f"v1 {path.name} {' '.join(map(str, fields))}\n".encode("ascii")
 
-    def add(self, path: str | Path) -> None:
-        """Register *path* as a temporary artifact."""
+    def register(self, path: Path, identity: FileIdentity) -> None:
+        """Publish the private receipt before exposing the one-shot registration."""
+        if FileIdentity.from_stat(path.lstat()) != identity:
+            raise OSError("Temporary file changed during publication")
+        if self._receipts is not None:
+            self._receipts.mkdir(mode=0o700, exist_ok=True)
+            if self._receipts.is_symlink():
+                raise OSError("Unsafe artifact state directory")
+            with (self._receipts / path.name).open("xb") as receipt:
+                receipt.write(self._proof(path, identity))
+        self._artifacts[str(path)] = _Artifact(identity)
         self._paths.add(str(path))
 
+    def recover(self, path: Path) -> bool:
+        """Restore only exact receipts. Torn, missing or malformed records prove nothing."""
+        if self._receipts is None or self._receipts.is_symlink():
+            return False
+        receipt = self._receipts / path.name
+        try:
+            identity = FileIdentity.from_stat(path.lstat())
+            if not identity.inode or receipt.is_symlink() or not receipt.is_file():
+                return False
+            proof = self._proof(path, identity)
+            with receipt.open("rb") as source:
+                if source.read(len(proof) + 1) != proof:
+                    return False
+        except OSError:
+            return False
+        self._artifacts[str(path)] = _Artifact(identity, "cleanup_pending")
+        self._paths.add(str(path))
+        return True
+
+    def contains(self, path: str | Path) -> bool:
+        key = str(path)
+        artifact = self._artifacts.get(key)
+        if artifact is None:
+            return False
+        try:
+            current = FileIdentity.from_stat(Path(path).lstat())
+        except FileNotFoundError:
+            self.discard(path)
+            return False
+        except OSError:
+            return False
+        if artifact.identity != current:
+            self.discard(path)
+            return False
+        return True
+
+    def add(self, path: str | Path) -> None:
+        """Explicitly register an existing file in an embedded host."""
+        self.register(Path(path), FileIdentity.from_stat(Path(path).lstat()))
+
     def discard(self, path: str | Path) -> None:
-        """Forget *path* without failing when it is already absent."""
         key = str(path)
         self._paths.discard(key)
-        self._claimed.discard(key)
+        artifact = self._artifacts.pop(key, None)
+        if artifact is not None and self._receipts is not None and not self._receipts.is_symlink():
+            try:
+                (self._receipts / Path(path).name).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove a private artifact receipt")
 
     def is_claimed(self, path: str | Path) -> bool:
-        """Return whether a registered path is reserved for an active stream."""
-        return str(path) in self._claimed
+        artifact = self._artifacts.get(str(path))
+        return artifact is not None and artifact.phase == "claimed"
+
+    def cleanup_pending(self, path: str | Path) -> bool:
+        artifact = self._artifacts.get(str(path))
+        return artifact is not None and artifact.phase == "cleanup_pending"
+
+    def claim(self, path: str | Path) -> FileIdentity | None:
+        artifact = self._artifacts.get(str(path))
+        if artifact is None or artifact.phase != "available" or not self.contains(path):
+            return None
+        artifact.phase = "claimed"
+        return artifact.identity
+
+    def finish(self, path: Path, claim: FileIdentity) -> None:
+        """A stale completion cannot consume or discard a subsequent registration."""
+        artifact = self._artifacts.get(str(path))
+        if artifact is not None and artifact.phase == "claimed" and artifact.identity is claim:
+            artifact.phase = "cleanup_pending"
+            self.remove(path)
+
+    def remove(self, path: Path) -> bool:
+        if self.is_claimed(path) or not self.contains(path):
+            return False
+        try:
+            path.unlink()
+        except OSError:
+            logger.warning("Could not remove an owned temporary artifact")
+            return False
+        self.discard(path)
+        return True
 
     def snapshot(self) -> frozenset[str]:
-        """Return an immutable snapshot of registered paths."""
         return frozenset(self._paths)
-
-    def clear(self) -> None:
-        """Forget every registered path."""
-        self._paths.clear()
-        self._claimed.clear()
 
 
 class SmuggleTempCoordinator:
-    """Own synchronization around the server's registered SMUGGLE paths."""
-
-    __slots__ = ("_lock", "_registry", "_claimed")
+    """Serialize artifact state changes, never the network stream."""
 
     def __init__(
         self,
         *,
         lock: LockType | None = None,
         paths: set[str] | None = None,
+        receipts: Path | None = None,
     ) -> None:
-        self._claimed: set[str] = set()
         self._lock = lock if lock is not None else threading.Lock()
-        self._registry = SmuggleTempRegistry(
-            paths if paths is not None else set(),
-            self._claimed,
-        )
+        self._registry = SmuggleTempRegistry(paths if paths is not None else set(), receipts)
 
     @contextmanager
     def transaction(self) -> Iterator[SmuggleTempRegistry]:
-        """Yield registry operations while holding the coordinator lock."""
         with self._lock:
             yield self._registry
 
     def contains(self, path: str | Path) -> bool:
-        """Thread-safely report whether *path* is registered."""
         with self.transaction() as registry:
             return registry.contains(path)
 
     def discard(self, path: str | Path) -> None:
-        """Thread-safely forget *path*."""
         with self.transaction() as registry:
             registry.discard(path)
 
     def snapshot(self) -> frozenset[str]:
-        """Return a thread-safe immutable snapshot of registered paths."""
         with self.transaction() as registry:
             return registry.snapshot()
 
     def remove_all_registered(self) -> int:
-        """Best-effort unlink and forget every currently registered path."""
-        removed = 0
         with self.transaction() as registry:
-            for path_str in registry.snapshot():
-                try:
-                    path = Path(path_str)
-                    if path.is_symlink() or not path.is_file():
-                        continue
-                    path.unlink(missing_ok=True)
-                    removed += 1
-                except OSError:
-                    pass
-            registry.clear()
-        return removed
+            return sum(registry.remove(Path(key)) for key in registry.snapshot())
 
-    def _claim(self, path: str | Path) -> bool:
-        """Atomically reserve one registered artifact for a response stream."""
-        key = str(path)
+    def _finish(self, path: Path, claim: FileIdentity) -> None:
         with self.transaction() as registry:
-            if not registry.contains(key) or registry.is_claimed(key):
-                return False
-            self._claimed.add(key)
-            return True
-
-    def _release(self, path: str | Path) -> None:
-        """Release a stream reservation and unregister its artifact."""
-        key = str(path)
-        with self.transaction() as registry:
-            self._claimed.discard(key)
-            registry.discard(key)
+            registry.finish(path, claim)
 
 
 @dataclass(frozen=True, slots=True)

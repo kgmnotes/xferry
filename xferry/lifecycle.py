@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from enum import Enum, auto
 from typing import Any, Protocol
 
 from .metrics import MetricsCollector
@@ -104,6 +105,14 @@ class CapacityGate:
             }
 
 
+class _Phase(Enum):
+    NEW = auto()
+    STARTING = auto()
+    RUNNING = auto()
+    STOPPING = auto()
+    CLOSED = auto()
+
+
 class ServerLifecycle:
     """Own server startup, listener admission, workers, and idempotent cleanup."""
 
@@ -149,14 +158,15 @@ class ServerLifecycle:
             lambda workers: ThreadPoolExecutor(max_workers=workers)
         )
         self._connections = CapacityGate(self.max_connections)
-        self._sockets_lock = threading.Lock()
+        self._sockets_lock = threading.RLock()
         self._sockets: dict[int, Any] = {}
         self._accepted_at: dict[int, float] = {}
         self._listener: Any | None = None
         self._executor: Any | None = None
-        self._running = False
-        self._cleanup_lock = threading.Lock()
-        self._cleaned = False
+        # SIGTERM can call stop on the listener thread itself.
+        self._state_lock = threading.RLock()
+        self._phase = _Phase.NEW
+        self._start_owns_cleanup = False
 
     @property
     def listener(self) -> Any | None:
@@ -164,75 +174,96 @@ class ServerLifecycle:
 
     @property
     def running(self) -> bool:
-        return self._running
+        return self._phase is _Phase.RUNNING
 
     @running.setter
     def running(self, value: bool) -> None:
-        self._running = bool(value)
+        """Compatibility for embedded clients driving handlers without start()."""
+        with self._state_lock:
+            if self._phase in (_Phase.NEW, _Phase.RUNNING) and not self._start_owns_cleanup:
+                self._phase = _Phase.RUNNING if value else _Phase.NEW
+                return
+        if not value:
+            self.stop()
 
     def start(self) -> None:
-        """Run the blocking listener loop and always clean owned resources."""
+        """Run a single listener lifetime. Only its owner finalizes partial setup."""
+        with self._state_lock:
+            if self._phase is not _Phase.NEW:
+                raise RuntimeError("Server lifecycle is single-use")
+            self._phase = _Phase.STARTING
+            self._start_owns_cleanup = True
         try:
             self._setup_tls()
+            if self._phase is not _Phase.STARTING:
+                return
             listener = self._socket_factory()
             self._listener = listener
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind((self.host, self.port))
             listener.listen(128)
-            self._running = True
+            if self._phase is not _Phase.STARTING:
+                return
+            self._executor = self._executor_factory(self.max_connections)
             start_renewal = getattr(self.tls_manager, "start_renewal", None)
             if callable(start_renewal):
                 start_renewal()
+            with self._state_lock:
+                if self._phase is not _Phase.STARTING:
+                    return
+                self._phase = _Phase.RUNNING
             self._metrics.mark_started()
-            self._on_started()
-            self._executor = self._executor_factory(self.max_connections)
-            self._accept_loop(listener, self._executor)
+            if self.running:
+                self._on_started()
+                self._accept_loop(listener, self._executor)
         except KeyboardInterrupt:
             self._on_interrupted()
         finally:
+            with self._state_lock:
+                self._start_owns_cleanup = False
             self.cleanup()
 
     def stop(self) -> None:
-        """Request loop termination; cleanup remains safe when called repeatedly."""
-        self._running = False
+        """Cancel startup or interrupt the listener without racing resource creation."""
+        with self._state_lock:
+            if self._phase in (_Phase.STOPPING, _Phase.CLOSED):
+                return
+            starting = self._phase is _Phase.STARTING
+            self._phase = _Phase.STOPPING
+            listener = None
+            if not starting:
+                listener, self._listener = self._listener, None
         self._connections.close()
         self._on_stopping()
         self._close_sockets()
-        with self._cleanup_lock:
-            listener, self._listener = self._listener, None
         if listener is not None:
             listener.close()
-        stop_renewal = getattr(self.tls_manager, "stop_renewal", None)
-        if callable(stop_renewal):
-            stop_renewal()
 
     def cleanup(self) -> None:
-        """Close every owned runtime resource at most once."""
-        with self._cleanup_lock:
-            if self._cleaned:
+        """Defer finalization to an active start() frame, then drain exactly once."""
+        self.stop()
+        with self._state_lock:
+            if self._start_owns_cleanup or self._phase is _Phase.CLOSED:
                 return
-            self._cleaned = True
-            self._running = False
+            self._phase = _Phase.CLOSED
             executor, self._executor = self._executor, None
             listener, self._listener = self._listener, None
 
-        self._connections.close()
-        self._on_stopping()
-        if listener is not None:
-            listener.close()
-        self._close_sockets()
-
-        stop_renewal = getattr(self.tls_manager, "stop_renewal", None)
-        if callable(stop_renewal):
-            stop_renewal()
         try:
-            if executor is not None:
-                executor.shutdown(wait=True, cancel_futures=True)
+            if listener is not None:
+                listener.close()
+            stop_renewal = getattr(self.tls_manager, "stop_renewal", None)
+            if callable(stop_renewal):
+                stop_renewal()
         finally:
             try:
-                self._cleanup_tls()
+                if executor is not None:
+                    executor.shutdown(wait=True, cancel_futures=True)
             finally:
-                self._on_shutdown()
+                try:
+                    self._cleanup_tls()
+                finally:
+                    self._on_shutdown()
 
     def acquire_connection(
         self,
@@ -265,7 +296,7 @@ class ServerLifecycle:
         with self._sockets_lock:
             if id(original) in self._sockets:
                 self._sockets[id(original)] = wrapped
-            if not self._running:
+            if not self.running:
                 wrapped.close()
 
     def _close_sockets(self) -> None:
@@ -295,7 +326,7 @@ class ServerLifecycle:
 
             return executor.submit(run_admitted, client_socket, client_address)
 
-        while self._running:
+        while self.running:
             try:
                 listener.settimeout(self.ACCEPT_TIMEOUT)
                 client_socket, client_address = listener.accept()
@@ -305,6 +336,10 @@ class ServerLifecycle:
                     self._reject_overloaded(client_socket)
                     continue
                 with self._sockets_lock:
+                    if not self.running:
+                        lease.release()
+                        client_socket.close()
+                        break
                     self._sockets[id(client_socket)] = client_socket
                     self._accepted_at[id(client_socket)] = accepted_at
                 try:
@@ -325,7 +360,7 @@ class ServerLifecycle:
             except TimeoutError:
                 continue
             except OSError:
-                if self._running:
+                if self.running:
                     raise
                 break
 

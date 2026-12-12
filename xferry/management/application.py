@@ -32,6 +32,7 @@ from .instances import (
     resolve_instance,
     user_data_dir,
 )
+from .removal import RemovalPlanChanged, confirmation_required
 
 
 class ManagementApplication:
@@ -105,9 +106,7 @@ class ManagementApplication:
             and not options.get("dry_run", False)
             and options.get("confirmed") is not True
         ):
-            return OperationResult(
-                2, "Purge requires confirmation; use --yes or confirm the prompt."
-            )
+            return confirmation_required()
         selected = self.resolve(instance)
         if action in {"update", "rollback"}:
             from .channels import normalize_channel
@@ -130,7 +129,21 @@ class ManagementApplication:
                 )
         if action == "uninstall" and not options.get("dry_run", False):
             with deployment_setup_lock():
-                return self._backend(selected).operate(action, selected, **options)
+                try:
+                    return self._backend(selected).operate(action, selected, **options)
+                except RemovalPlanChanged:
+                    return OperationResult(
+                        2,
+                        "Removal plan changed during review. Check the deployment before retrying.",
+                        details={
+                            "code": "removal_plan_changed",
+                            "next_actions": [
+                                f"xferry status --instance {selected.id}",
+                                f"xferry uninstall --instance {selected.id} --dry-run"
+                                + (" --purge" if options.get("purge") else ""),
+                            ],
+                        },
+                    )
         return self._backend(selected).operate(action, selected, **options)
 
     @with_progress

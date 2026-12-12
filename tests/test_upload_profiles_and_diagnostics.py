@@ -688,7 +688,9 @@ def test_advanced_upload_to_deleted_smuggle_name_cannot_retain_provenance(
     artifact_name = Path(str(artifact_url)).name
     assert upload_server.handle_delete(make_request("DELETE", str(artifact_url))).status_code == 200
     with upload_server._get_handler_context().smuggle_temp.transaction() as registry:
+        (upload_dir / artifact_name).touch()
         registry.add(upload_dir / artifact_name)
+        (upload_dir / artifact_name).unlink()
 
     payload = b"advanced attacker XHTML"
     response = upload_server.handle_advanced_upload(
@@ -723,7 +725,9 @@ def test_advanced_upload_get_waits_for_stale_smuggle_provenance_to_clear(
     artifact_name = Path(str(artifact_url)).name
     assert upload_server.handle_delete(make_request("DELETE", str(artifact_url))).status_code == 200
     with upload_server._get_handler_context().smuggle_temp.transaction() as registry:
+        (upload_dir / artifact_name).touch()
         registry.add(upload_dir / artifact_name)
+        (upload_dir / artifact_name).unlink()
 
     original_publish = upload_server._get_upload_storage().publish_bytes
     published = threading.Event()

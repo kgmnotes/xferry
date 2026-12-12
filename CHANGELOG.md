@@ -4,6 +4,22 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Read-only browser workflow status with action availability, reason codes
+  and counts. The Requests batch stop action is available to automation.
+- Managed removal previews now distinguish removal, retention and uncertain
+  resources. Interrupted changes give scripts recovery guidance.
+
+### Fixed
+
+- Preserve unverified temporary-looking files at startup and warn operators.
+  A late one-shot response cannot consume a replacement uploaded through xferry.
+- Keep upload queues, file listings, retries, note edits and encrypted transfer
+  recovery consistent when operations overlap or finish out of order.
+- Prevent repeated server starts and second HTTP responses after a partial write.
+  A temporary cleanup error no longer reports a published upload as failed.
+
 ## [0.5.1] - 2026-11-08
 
 ### Added

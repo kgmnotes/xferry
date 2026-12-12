@@ -653,7 +653,13 @@ class EncryptedStorageService:
             if record.status == "partial" and self._now() - record.updated_at > self.incomplete_ttl:
                 self._delete_locked(record.file_id)
                 return None
-            return record
+            return self._recover_commit_locked(record)
+
+    def _recover_commit_locked(self, record: EncryptedStoredFile) -> EncryptedStoredFile:
+        # A failed rename or journal write can leave a live process between
+        # namespaces. Finish just this commit before projecting its public state.
+        # Let I/O errors propagate so clients never interpret them as absence.
+        return self._finish_committing(record) if record.status == "committing" else record
 
     def _require_file(self, file_id: str) -> EncryptedStoredFile:
         record = self.get(file_id)
@@ -837,11 +843,12 @@ class EncryptedStorageService:
         if part_exists:
             self._validate_data_file(part_path, expected_size=record.manifest.ciphertext_size)
             os.replace(part_path, complete_path)  # noqa: PTH105 - atomic data publication
-            self._fsync_directory(self.data_dir)
         elif complete_exists:
             self._validate_data_file(complete_path, expected_size=record.manifest.ciphertext_size)
         else:
             raise EncryptedStorageCorrupt("committing encrypted data is missing")
+        # A previous attempt may have failed immediately after the rename.
+        self._fsync_directory(self.data_dir)
         completed = replace(
             record,
             status="complete",
@@ -878,23 +885,35 @@ class EncryptedStorageService:
             raise ValueError("invalid encrypted storage status")
         with self._lock:
             self._expire_incomplete_locked(self._now())
-            return self._list_files_locked(status=status)
+            return self._list_files_locked(status=status, recover_commits=True)
 
     def _list_files_locked(
         self,
         *,
         status: EncryptedStorageStatus | None = None,
+        recover_commits: bool = False,
     ) -> tuple[EncryptedStoredFile, ...]:
         records: list[EncryptedStoredFile] = []
         for path in sorted(self.state_dir.glob("*.json"), key=lambda item: item.name):
             record = self._read_state_path(path)
+            if recover_commits:
+                record = self._recover_commit_locked(record)
             if status is None or record.status == status:
                 records.append(record)
         return tuple(records)
 
-    def delete(self, file_id: str) -> bool:
-        """Durably remove one encrypted file and its sidecar."""
+    def delete(
+        self,
+        file_id: str,
+        *,
+        expected_status: Literal["partial", "complete"] | None = None,
+    ) -> bool:
+        """Check the requested namespace and remove its data in one transaction."""
         with self._lock:
+            if expected_status is not None:
+                record = self.get(file_id)
+                if record is None or record.status != expected_status:
+                    return False
             return self._delete_locked(file_id)
 
     def _delete_locked(self, file_id: str) -> bool:

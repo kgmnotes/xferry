@@ -534,6 +534,19 @@ def test_remote_update_enablement_has_no_settings_or_environment_surface() -> No
         load_settings_text("[server]\nremote_updates_enabled = true\n")
 
 
+def _rollback_success(before: str, target: str, *, dry_run: bool = False) -> ReleaseResult:
+    return ReleaseResult(
+        0,
+        "rollback_dry_run" if dry_run else "rollback_complete",
+        version=target,
+        dry_run=dry_run,
+        before=before,
+        target=target,
+        active=before if dry_run else target,
+        rollback="not_needed",
+    )
+
+
 def test_default_disabled_update_does_not_disable_local_release_operations(
     tmp_path: Path,
 ) -> None:
@@ -559,11 +572,7 @@ def test_default_disabled_update_does_not_disable_local_release_operations(
         staging_parent=tmp_path / "staging",
     )
 
-    assert manager.rollback("0.5.1", False) == ReleaseResult(
-        0,
-        "rollback_complete",
-        version="0.5.1",
-    )
+    assert manager.rollback("0.5.1", False) == _rollback_success("0.5.0", "0.5.1")
     assert (layout.release_root / "current").readlink() == Path("releases/0.5.1")
 
     assert manager.uninstall(False, False, False) == ReleaseResult(0, "uninstall_complete")
@@ -2076,7 +2085,7 @@ def test_successful_rollback_restores_a_confirmed_prior_inactive_service(tmp_pat
         runner=runner,
     ).rollback("0.5.0", False)
 
-    assert result == ReleaseResult(0, "rollback_complete", version="0.5.0")
+    assert result == _rollback_success("0.5.1", "0.5.0")
     assert (layout.release_root / "current").readlink() == Path("releases/0.5.0")
     assert runner.active is False
     assert ("systemctl", "stop", "xferry.service") in runner.commands
@@ -2594,7 +2603,15 @@ def test_rollback_reports_incomplete_restore_when_post_stop_state_probe_fails(
         health=lambda *_args: HealthResult(False, "candidate unhealthy"),
     ).rollback("0.5.0", False)
 
-    assert result == ReleaseResult(1, "restore_incomplete", version="0.5.0")
+    assert result == ReleaseResult(
+        1,
+        "restore_incomplete",
+        version="0.5.0",
+        before="0.5.1",
+        target="0.5.0",
+        active="0.5.1",
+        rollback="incomplete",
+    )
     assert (layout.release_root / "current").readlink() == Path("releases/0.5.1")
     assert ("systemctl", "stop", "xferry.service") in runner.commands
 
@@ -2721,7 +2738,15 @@ def test_failed_rollback_restores_a_previously_inactive_service_without_ping(
         health=health,
     ).rollback("0.5.0", False)
 
-    assert result == ReleaseResult(6, "candidate_unhealthy", version="0.5.0")
+    assert result == ReleaseResult(
+        6,
+        "candidate_unhealthy",
+        version="0.5.0",
+        before="0.5.1",
+        target="0.5.0",
+        active="0.5.1",
+        rollback="restored",
+    )
     assert (layout.release_root / "current").readlink() == Path("releases/0.5.1")
     assert runner.active is False
     assert health_versions == ["0.5.0"]
@@ -2771,7 +2796,7 @@ def test_default_rollback_selects_previous_verified_release_and_keeps_old_curren
 
     result = _manager(tmp_path, layout, FakeDownloader({}), runner=runner).rollback(None, False)
 
-    assert result == ReleaseResult(0, "rollback_complete", version="0.5.1")
+    assert result == _rollback_success("0.5.2", "0.5.1")
     assert (layout.release_root / "current").readlink() == Path("releases/0.5.1")
     assert sorted(path.name for path in releases.iterdir()) == ["0.5.1", "0.5.2"]
     assert runner.restart_count == 1
@@ -2791,12 +2816,7 @@ def test_release_preflight_uses_the_managers_platform_source(
 
     result = _manager(tmp_path, layout, FakeDownloader({})).rollback("0.5.1", True)
 
-    assert result == ReleaseResult(
-        0,
-        "rollback_dry_run",
-        version="0.5.1",
-        dry_run=True,
-    )
+    assert result == _rollback_success("0.5.0", "0.5.1", dry_run=True)
 
 
 def test_exact_rollback_uses_only_a_verified_installed_target(tmp_path: Path) -> None:
@@ -2809,7 +2829,7 @@ def test_exact_rollback_uses_only_a_verified_installed_target(tmp_path: Path) ->
 
     result = _manager(tmp_path, layout, FakeDownloader({}), runner=runner).rollback("0.5.0", False)
 
-    assert result == ReleaseResult(0, "rollback_complete", version="0.5.0")
+    assert result == _rollback_success("0.5.2", "0.5.0")
     assert (layout.release_root / "current").readlink() == Path("releases/0.5.0")
     assert sorted(path.name for path in (layout.release_root / "releases").iterdir()) == [
         "0.5.0",
@@ -3003,6 +3023,29 @@ def test_default_uninstall_removes_only_managed_runtime_and_preserves_state(
     ]
 
 
+def test_uninstall_rechecks_ownership_under_lock_before_disable_and_unlink(
+    tmp_path: Path,
+) -> None:
+    layout = _layout(tmp_path)
+    unit, _, _, _ = _seed_uninstall_state(tmp_path, layout)
+    runner = FakeRunner()
+    manager = _manager(tmp_path, layout, FakeDownloader({}), runner=runner)
+    checks: list[int] = []
+
+    def ownership() -> None:
+        with pytest.raises(MutationLocked):
+            with managed_mutation(layout.lock_file, effective_uid=lambda: 0, root_uid=os.getuid()):
+                pass
+        checks.append(len(runner.commands))
+        if len(checks) == 2:
+            raise ValueError("ownership changed")
+
+    with pytest.raises(ValueError, match="ownership changed"):
+        manager.uninstall(False, True, False, verify_ownership=ownership)
+    assert checks == [0, 1]
+    assert unit.exists() and layout.release_root.exists()
+
+
 @pytest.mark.parametrize(
     ("probe_code", "probe_output", "removes_runtime"),
     [
@@ -3132,7 +3175,7 @@ def test_all_dry_runs_leave_files_processes_and_lock_unchanged(tmp_path: Path) -
         rollback="not_needed",
         next_actions=("Run `sudo xferry update --to 0.5.1` to apply.",),
     )
-    assert rollback == ReleaseResult(0, "rollback_dry_run", version="0.5.1", dry_run=True)
+    assert rollback == _rollback_success("0.5.0", "0.5.1", dry_run=True)
     assert uninstall == ReleaseResult(0, "uninstall_dry_run", dry_run=True)
     assert (layout.release_root / "current").readlink() == Path("releases/0.5.0")
     assert sorted(path.name for path in (layout.release_root / "releases").iterdir()) == [

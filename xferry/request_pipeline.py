@@ -180,6 +180,7 @@ class RequestPipeline:
         upgrade_data: bytes = b"",
     ) -> bool:
         """Process one request and return ``True`` when the connection should stay open."""
+        response: HTTPResponse | None = None
         start_time = time.monotonic()
         request_id = secrets.token_hex(4)
         direct_response_request_id: str | None = None
@@ -373,6 +374,7 @@ class RequestPipeline:
                 request, request_id=request_id, transfer_admitted=transfer_admitted
             )
 
+            streaming = response.is_streaming
             bytes_sent = self._server._send_response(response, client_socket, build_args)
             self._server._record_metric(
                 response.status_code,
@@ -380,7 +382,7 @@ class RequestPipeline:
                 error=response.status_code >= 500,
             )
 
-            if response.is_streaming:
+            if streaming:
                 use_keep_alive = False
 
             duration_ms = (time.monotonic() - start_time) * 1000
@@ -402,7 +404,10 @@ class RequestPipeline:
                 request_id,
                 client_address[0],
             )
+            if response is not None and response.committed:
+                return False
             self._server._record_metric(500, 0, error=True)
+            build_args["keep_alive"] = False
             error_response = self._server._build_error_response(
                 500,
                 "Internal Server Error",
@@ -435,7 +440,11 @@ class RequestPipeline:
         try:
             response = self._server._dispatch_handler(request)
             if request_id is not None:
-                self._server._post_process_response(request, response, request_id)
+                try:
+                    self._server._post_process_response(request, response, request_id)
+                except Exception:
+                    response.close_stream()
+                    raise
             return response
         finally:
             if lease is not None:
@@ -452,13 +461,19 @@ class RequestPipeline:
         """Send a direct response outside the normal response pipeline and record metrics."""
         if request_id is not None:
             response.set_header(_REQUEST_ID_HEADER, request_id)
+        build_args["keep_alive"] = False
         payload = response.build(**build_args)
-        client_socket.sendall(payload)
-        self._server._record_metric(
-            response.status_code,
-            len(payload),
-            error=response.status_code >= 500,
-        )
+        response.committed = True
+        try:
+            client_socket.sendall(payload)
+            self._server._record_metric(
+                response.status_code,
+                len(payload),
+                error=response.status_code >= 500,
+            )
+        except Exception:
+            # A partial write already owns the connection, even on upgrade rejection.
+            logger.exception("Direct response failed after commitment")
 
     def _process_websocket_upgrade(
         self,

@@ -673,8 +673,11 @@ def test_password_file_setting_cannot_be_edited_as_plain_text(tmp_path):
 def test_primary_menu_uses_observed_state_and_routes_recovery(
     tmp_path, monkeypatch, state, expected
 ):
-    item = instances.Instance(
-        "chosen", "docker", tmp_path / "profile.ini", tmp_path / "manifest.json"
+    item = SimpleNamespace(
+        id="chosen",
+        backend="docker",
+        config=tmp_path / "profile.ini",
+        spec=SimpleNamespace(artifact={}),
     )
     monkeypatch.setattr(instances, "discover_instances", lambda: (item,))
     monkeypatch.setattr(
@@ -693,6 +696,40 @@ def test_primary_menu_uses_observed_state_and_routes_recovery(
             "chosen",
         ]
     ]
+
+
+@pytest.mark.parametrize("backend", ["docker", "native"])
+@pytest.mark.parametrize("state", ["incomplete", "retained"])
+def test_recovery_menus_preserve_the_selected_testing_installation(
+    tmp_path, monkeypatch, backend, state
+):
+    from xferry.management import wizard
+
+    item = SimpleNamespace(
+        id="chosen",
+        backend=backend,
+        config=tmp_path / "profile.ini",
+        spec=SimpleNamespace(artifact={"channel": "testing"}),
+    )
+    other = SimpleNamespace(id="other", backend=backend, config=tmp_path / "other.ini")
+    monkeypatch.setattr(instances, "discover_instances", lambda: (other, item))
+    monkeypatch.setattr(
+        application,
+        "default_application",
+        lambda: SimpleNamespace(observe=lambda chosen: ObservedState(state)),
+    )
+    commands = []
+
+    def dispatch(command):
+        commands.append(command)
+        return 0
+
+    answers = iter(["1", "2"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    assert wizard.menu("en", dispatch, plain=True) == 0
+    assert interactive.menu("en", dispatch, ui=ScriptedUI("primary", "chosen", "exit")) == 0
+    expected = ["setup", "--backend", backend, "--channel", "testing", "--instance", "chosen"]
+    assert commands == [expected, expected]
 
 
 def test_main_menu_selects_instance_for_direct_status_action(tmp_path, monkeypatch):

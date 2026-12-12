@@ -7,6 +7,20 @@ before implementation.
 For a map of the source, execution paths and focused tests, read the
 [developer guide](docs/developer-guide.md).
 
+## Working on workflows
+
+Contributors and coding agents can use the [state machine map](docs/state-machines.md)
+to locate the owner, recovery rules and relevant tests. Reproduce the failure
+at the boundary where an operation can be interrupted, repeated or superseded.
+Keep action guards next to the owner and test that commands and controls agree.
+Update the map when a guard, terminal state or recovery procedure changes.
+
+For browser automation, discover commands with `XferryApp.describe()` and read
+`XferryApp.getWorkflowStatus(name)`. Keep diagnostics free of file names,
+editor content, credentials, raw errors and request data. For deployment
+automation use `--json`, check the exit code and observe the selected instance
+again after an interruption. Use disposable local roots for integration checks.
+
 ## Development setup
 
 Use Python 3.11 or newer for development and pre-commit hook environments;

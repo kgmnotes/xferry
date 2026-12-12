@@ -63,6 +63,7 @@ nav:
       - Developer guide: developer-guide.md
       - Performance measurements: performance.md
       - Architecture: architecture.md
+      - State machines and recovery: state-machines.md
       - Frontend contract: frontend-contract.md
       - Architecture decisions:
           - Index: ADR/README.md
@@ -79,3 +80,4 @@ nav:
           - Controlled distribution: ADR/ADR-011-controlled-distribution.md
           - Encrypted streaming transfers: ADR/ADR-012-encrypted-streaming-transfers.md
           - Unified deployment and capacity: ADR/ADR-013-unified-deployment-and-capacity.md
+          - Workflow state ownership: ADR/ADR-014-workflow-state.md

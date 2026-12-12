@@ -1348,7 +1348,7 @@ class TestServerHelpers:
         assert frame[0] == WS_CLOSE
         return struct.unpack("!H", frame[1][:2])[0]
 
-    def test_cleanup_old_smuggle_files_removes_stale_html(self, temp_dir):
+    def test_cleanup_old_smuggle_files_preserves_unverified_html(self, temp_dir):
         (temp_dir / "index.html").write_text("<html>ok</html>")
         server = make_server(root_dir=str(temp_dir), quiet=True)
         stale = server.upload_dir / "smuggle_0000000000000000.html"
@@ -1358,7 +1358,7 @@ class TestServerHelpers:
 
         server._cleanup_old_smuggle_files()
 
-        assert not stale.exists()
+        assert stale.read_bytes() == b"stale"
         assert keep.exists()
 
     def test_server_leaves_upload_notes_as_regular_upload_content(self, temp_dir):
@@ -1908,7 +1908,9 @@ class TestServerHelpers:
         assert deleted.status_code == 200
         assert not server.handler_context.smuggle_temp.contains(server.upload_dir / artifact_name)
         with server.handler_context.smuggle_temp.transaction() as registry:
+            (server.upload_dir / artifact_name).touch()
             registry.add(server.upload_dir / artifact_name)
+            (server.upload_dir / artifact_name).unlink()
 
         uploaded = server.handle_post(
             make_request(
@@ -1941,7 +1943,9 @@ class TestServerHelpers:
         artifact_name = Path(artifact_url).name
         assert server.handle_delete(make_request("DELETE", artifact_url)).status_code == 200
         with server.handler_context.smuggle_temp.transaction() as registry:
+            (server.upload_dir / artifact_name).touch()
             registry.add(server.upload_dir / artifact_name)
+            (server.upload_dir / artifact_name).unlink()
 
         original_publish = server._get_upload_storage().publish_bytes
         published = threading.Event()
@@ -2222,7 +2226,9 @@ class TestServerHelpers:
         fresh_temp.write_text("fresh", encoding="utf-8")
         os.utime(old_temp, (80, 80))
         os.utime(fresh_temp, (95, 95))
-        server._temp_smuggle_files.update({str(old_temp), str(fresh_temp)})
+        with server._get_handler_context().smuggle_temp.transaction() as registry:
+            registry.add(old_temp)
+            registry.add(fresh_temp)
         monkeypatch.setattr("xferry.handlers.smuggle.time.time", lambda: 100.0)
 
         removed = server.cleanup_smuggle_temp_artifacts()
@@ -2251,7 +2257,8 @@ class TestServerHelpers:
         user_file.write_text("user upload", encoding="utf-8")
         os.utime(generated_temp, (80, 80))
         os.utime(user_file, (80, 80))
-        server._temp_smuggle_files.add(str(generated_temp))
+        with server._get_handler_context().smuggle_temp.transaction() as registry:
+            registry.add(generated_temp)
         monkeypatch.setattr("xferry.handlers.smuggle.time.time", lambda: 100.0)
 
         removed = server.cleanup_smuggle_temp_artifacts()
@@ -2275,7 +2282,9 @@ class TestServerHelpers:
         new_temp.write_text("new", encoding="utf-8")
         os.utime(old_temp, (80, 80))
         os.utime(new_temp, (90, 90))
-        server._temp_smuggle_files.update({str(old_temp), str(new_temp)})
+        with server._get_handler_context().smuggle_temp.transaction() as registry:
+            registry.add(old_temp)
+            registry.add(new_temp)
 
         removed = server.cleanup_smuggle_temp_artifacts()
 
@@ -2299,7 +2308,9 @@ class TestServerHelpers:
         new_temp.write_bytes(b"5678")
         os.utime(old_temp, (80, 80))
         os.utime(new_temp, (90, 90))
-        server._temp_smuggle_files.update({str(old_temp), str(new_temp)})
+        with server._get_handler_context().smuggle_temp.transaction() as registry:
+            registry.add(old_temp)
+            registry.add(new_temp)
 
         removed = server.cleanup_smuggle_temp_artifacts()
 
@@ -2346,7 +2357,8 @@ class TestServerHelpers:
         old_temp = upload_dir / "smuggle_0000000000000007.html"
         old_temp.write_text("old", encoding="utf-8")
         os.utime(old_temp, (80, 80))
-        server._temp_smuggle_files.add(str(old_temp))
+        with server._get_handler_context().smuggle_temp.transaction() as registry:
+            registry.add(old_temp)
         source_path = upload_dir / "small.txt"
         source_path.write_bytes(b"small payload")
 
@@ -2992,7 +3004,8 @@ class TestServerHelpers:
         shutdown_calls: list[tuple[bool, bool]] = []
         stale_temp = temp_dir / "stale-smuggle.html"
         stale_temp.write_text("temp", encoding="utf-8")
-        server._temp_smuggle_files.add(str(stale_temp))
+        with server._get_handler_context().smuggle_temp.transaction() as registry:
+            registry.add(stale_temp)
         server._tls.enabled = True
         server._tls._used_self_signed = True
 

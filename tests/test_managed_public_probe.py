@@ -271,10 +271,10 @@ def test_public_engine_drives_distinct_versions_and_checks_preservation(
             "dry_run": False,
             "code": "rollback_complete",
             "detail": "unit release",
-            "before": None,
-            "target": None,
-            "active": None,
-            "rollback": "not_attempted",
+            "before": "0.6.0",
+            "target": "0.5.0",
+            "active": "0.5.0",
+            "rollback": "not_needed",
             "next_actions": [],
         }
         if phase == "update":
@@ -287,7 +287,6 @@ def test_public_engine_drives_distinct_versions_and_checks_preservation(
                 before="0.5.0",
                 target="0.6.0",
                 active="0.5.0" if dry_run else "0.6.0",
-                rollback="not_needed",
             )
         else:
             write_identity("0.5.0", release_metadata=True)
