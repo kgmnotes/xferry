@@ -24,7 +24,7 @@ repos:
       - id: mypy
         additional_dependencies:
           - acme==5.8.0
-          - cryptography==50.0.2
+          - cryptography==51.0.1
           - josepy==2.2.0
           - PyOpenSSL==26.4.0
           - packaging==26.3
